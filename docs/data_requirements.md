@@ -153,7 +153,13 @@ Target path:
 - `resources/drugs/pdsp_ki.csv`
 
 Source:
-- PDSP Ki database page: <https://pdsp.unc.edu/databases/kidb.php>
+- The PDSP Ki database, from the NIMH Psychoactive Drug Screening Program.
+  The page this file was obtained from,
+  `https://pdsp.unc.edu/databases/kidb.php`, no longer resolved as of
+  2026-12-02, and the file carries no version of its own, so the copy in use
+  is identified by the checksum pinned in `configs/resources.yaml`. Keep that
+  copy: a different export of the database would change drug-target pairs
+  and so the results.
 
 Expected format:
 - CSV

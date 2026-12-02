@@ -152,31 +152,45 @@ resources:
     description: "MSigDB v2024.1 canonical pathways (KEGG, Reactome, WikiPathways, BioCarta)"
 
   # --- Drug-target data ---
+  # The drug sources are pinned by checksum because results depend on which
+  # download was used, and three of the four carry no version in their URL.
+  # ChEMBL is the exception: its release number is part of the URL and the
+  # file name, releases are immutable, and the database is 26 GB, so hashing
+  # it on every check would cost minutes for no added certainty.
   chembl_sqlite:
     branches: [shared]
     url: "https://ftp.ebi.ac.uk/pub/databases/chembl/ChEMBLdb/releases/chembl_35/chembl_35_sqlite.tar.gz"
     checksum: ""
     local_path: "resources/drugs/chembl_35.db"
     archive_member: "chembl_35/chembl_35_sqlite/chembl_35.db"
-    description: "ChEMBL v35 SQLite database - primary drug-target source for drug_loader"
+    description: "ChEMBL v35 SQLite database - primary drug-target source for drug_loader; pinned by release, not by checksum"
 
   pdsp_ki:
     branches: [shared]
-    description: "PDSP Ki database - manual download required (no direct URL). See https://pdsp.unc.edu/databases/kidb.php"
+    # The database page this entry used to name stopped resolving by
+    # 2026-12-02, so there is no download instruction to give; the checksum
+    # below identifies the copy the analysis has always used.
+    description: "PDSP Ki database - manual download, no current public URL; see docs/data_requirements.md"
+    checksum: "sha256:6aad4f224fd6db8c7ae186a5286fb24aef7a847eed02c13460a14d184ad9eb65"
     local_path: "resources/drugs/pdsp_ki.csv"
     manual: true
 
   dgidb_interactions:
     branches: [shared]
     url: "https://dgidb.org/data/2024-Dec/interactions.tsv"
-    checksum: ""
+    checksum: "sha256:ee255dce75924ef5075d8204fc7d0276a463984c555e41b9d55f6a46473db70b"
     local_path: "resources/drugs/dgidb_interactions.tsv"
     description: "DGIdb v5.0.7 (Dec 2024) bulk interaction download - secondary source for confidence scoring"
 
   chembl_pubchem_unichem:
     branches: [shared]
     url: "https://ftp.ebi.ac.uk/pub/databases/chembl/UniChem/data/wholeSourceMapping/src_id1/src1src22.txt.gz"
-    checksum: ""
+    # UniChem rebuilds this file with every release and the URL carries no
+    # version, so the checksum is the only thing identifying which mapping a
+    # run used. This is the copy the frozen baseline read, confirmed on the
+    # cluster: 22,816,395 bytes, 2,832,784 mappings. Two other versions were
+    # in circulation when it was pinned, which is why this entry exists.
+    checksum: "sha256:09878bfb8115f61ae2ce9ebaa0f6ebb94ca14526aaf6e44a71a2943a6a33145d"
     local_path: "resources/drugs/src1src22.txt.gz"
     description: "UniChem ChEMBL->PubChem CID mapping - populates drug_pubchem_cid for LINCS PubChem matching"
 

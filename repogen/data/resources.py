@@ -33,6 +33,11 @@ logger = setup_logging(__name__)
 _CHUNK_SIZE = 8192
 _REQUEST_TIMEOUT = 60
 
+#: Checksum values in the catalogue that stand for "not pinned yet".  A
+#: resource carrying one of these is downloaded and used without
+#: verification, so it is reported as unpinned rather than as verified.
+PLACEHOLDER_CHECKSUMS = frozenset({"", "...", "abc123...", "def456..."})
+
 
 # ---------------------------------------------------------------------------
 # Main entry point
@@ -1112,6 +1117,52 @@ def _extract_tar_gz(archive_path: Path, target_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def default_resources_config() -> Optional[Path]:
+    """The resource catalogue shipped beside the package, if it is there.
+
+    Returned so callers that are not given a catalogue path can still read
+    the pinned checksums without guessing one relative to the working
+    directory.  An installed copy may not carry ``configs/``, so the
+    absence of the file is a normal outcome and callers treat it as "no
+    resource is pinned" rather than as an error.
+    """
+    candidate = Path(__file__).resolve().parents[2] / "configs" / "resources.yaml"
+    return candidate if candidate.is_file() else None
+
+
+def pinned_checksums(resources_config: Optional[Path] = None) -> dict[str, str]:
+    """Expected checksum of each resource whose version is pinned.
+
+    Args:
+        resources_config: Catalogue to read; defaults to the one shipped
+            beside the package.
+
+    Returns:
+        Resource name to checksum, as written in the catalogue.  Entries
+        with no checksum or a placeholder are left out, so a caller can read
+        a missing key as "this resource is not pinned" without having to
+        recognise placeholders itself.
+    """
+    path = resources_config or default_resources_config()
+    if path is None or not Path(path).is_file():
+        return {}
+    with open(path) as fh:
+        catalogue = yaml.safe_load(fh) or {}
+    pinned: dict[str, str] = {}
+    for name, spec in (catalogue.get("resources") or {}).items():
+        if not isinstance(spec, dict):
+            continue
+        checksum = str(spec.get("checksum") or "").strip()
+        if checksum and _checksum_hex(checksum) not in PLACEHOLDER_CHECKSUMS:
+            pinned[name] = checksum
+    return pinned
+
+
+def _checksum_hex(expected: str) -> str:
+    """The hex part of a checksum, dropping any ``algorithm:`` prefix."""
+    return expected.split(":", 1)[1] if ":" in expected else expected
+
+
 def verify_checksum(filepath: Path, expected: str) -> bool:
     """Verify a file's checksum.
 
@@ -1130,7 +1181,7 @@ def verify_checksum(filepath: Path, expected: str) -> bool:
         algorithm = "sha256"
         expected_hex = expected
 
-    if expected_hex in ("...", "abc123...", "def456...", ""):
+    if expected_hex in PLACEHOLDER_CHECKSUMS:
         logger.info("Skipping placeholder checksum for %s", filepath.name)
         return True
 
