@@ -1557,8 +1557,15 @@ def load_pdsp(
     """Load PDSP Ki database CSV export.
 
     Maps pharmacological target names to HGNC gene symbols using
-    :data:`PDSP_TARGET_MAP`.  Converts Ki to pChEMBL-equivalent:
-    ``pchembl = 9 - log10(Ki_nM)``.
+    :data:`PDSP_TARGET_MAP`.  Converts an exact Ki to its pChEMBL
+    equivalent, ``pchembl = 9 - log10(Ki_nM)``.
+
+    The file is a screening panel, so about half of its rows report a bound
+    rather than a measurement.  Those are read from its qualifier column
+    and treated by what they mean: an upper bound ("Ki > 10000", no binding
+    found up to 10 uM) is not a target claim and makes no drug-gene pair,
+    while a lower bound ("Ki < x") keeps its pair but carries no exact
+    value.
 
     Args:
         pdsp_csv: Path to PDSP CSV file.
@@ -1604,9 +1611,41 @@ def load_pdsp(
     df["_drug_name_clean"] = df[drug_col].astype(str).str.strip()
     df = df[df["_drug_name_clean"] != ""].copy()
 
+    # A qualified Ki is a bound, not a measurement. "Ki > 10000" reports that
+    # no binding was found up to 10 uM, which is the opposite of a target
+    # claim, so such a row makes no drug-gene pair at all. "Ki < x" says the
+    # drug binds at least that strongly: the pair stands, but the number is
+    # not an exact value and is left empty rather than stored as one. The
+    # relation itself is recorded by the affinity provenance columns (record
+    # 051). Where the export carries no qualifier column, every row is taken
+    # as exact, which is the previous behaviour.
+    qualifier = _pdsp_qualifiers(df, col_map.get("qualifier"))
+    n_before_qualifier = len(df)
+    df = df.loc[qualifier != ">"].copy()
+    qualifier = qualifier.loc[df.index]
+    n_dropped_upper_bound = n_before_qualifier - len(df)
+    n_lower_bound = int((qualifier == "<").sum())
+    if col_map.get("qualifier"):
+        logger.info(
+            "PDSP qualifier column %r: dropped %d rows reporting no binding "
+            "up to a bound (Ki >), kept %d lower-bound rows (Ki <) without an "
+            "exact value, %d exact rows remain",
+            col_map["qualifier"], n_dropped_upper_bound, n_lower_bound,
+            len(df) - n_lower_bound,
+        )
+    else:
+        logger.warning(
+            "PDSP export has no qualifier column; every Ki is taken as an "
+            "exact measurement, so any bound in the file is read as a value"
+        )
+
+    if df.empty:
+        return pd.DataFrame()
+
     ki_values = pd.to_numeric(df[ki_col], errors="coerce") if ki_col else pd.Series(np.nan, index=df.index)
-    df["pchembl_value"] = np.where(ki_values > 0, 9.0 - np.log10(ki_values), np.nan)
-    df["affinity_value"] = np.where(ki_values > 0, ki_values, np.nan)
+    exact = (ki_values > 0) & (qualifier == "=")
+    df["pchembl_value"] = np.where(exact, 9.0 - np.log10(ki_values), np.nan)
+    df["affinity_value"] = np.where(exact, ki_values, np.nan)
 
     result = pd.DataFrame({
         "drug_name": df["_drug_name_clean"].values,
@@ -1631,6 +1670,22 @@ def load_pdsp(
     return result
 
 
+def _pdsp_qualifiers(df: pd.DataFrame, qualifier_col: Optional[str]) -> pd.Series:
+    """Each row's Ki qualifier as ``=``, ``>`` or ``<``.
+
+    A blank, a missing column or anything unrecognised is read as ``=``, an
+    exact value, so an export without the column behaves as before and an
+    unexpected marker never silently removes a row.
+    """
+    if not qualifier_col or qualifier_col not in df.columns:
+        return pd.Series("=", index=df.index)
+    raw = df[qualifier_col].fillna("").astype(str).str.strip()
+    out = pd.Series("=", index=df.index)
+    out[raw.str.startswith(">")] = ">"
+    out[raw.str.startswith("<")] = "<"
+    return out
+
+
 def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
     """Heuristically detect PDSP column names."""
     cols_lower = {c.lower().strip(): c for c in df.columns}
@@ -1642,6 +1697,10 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
     ki_candidates = ["ki (nm)", "ki_nm", "ki (nanomolar)", "ki",
                      "ki_nM", "ki_value"]
     species_candidates = ["species", "organism", "test species"]
+    # The qualifier says whether a Ki is an exact value or a bound. The
+    # shipped export calls it "ki Note" and fills it with ">" or "<".
+    qualifier_candidates = ["ki note", "ki_note", "ki qualifier", "qualifier",
+                            "relation", "note"]
 
     drug_col = _first_match(cols_lower, drug_candidates)
     target_col = _first_match(cols_lower, target_candidates)
@@ -1654,6 +1713,7 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
         "target": target_col,
         "ki": _first_match(cols_lower, ki_candidates),
         "species": _first_match(cols_lower, species_candidates),
+        "qualifier": _first_match(cols_lower, qualifier_candidates),
     }
 
 
