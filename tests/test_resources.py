@@ -16,7 +16,9 @@ from repogen.data.resources import (
 
     _POSTPROCESSORS,
     _resolve_dotted_path,
+    default_resources_config,
     generate_lincs_gene_info,
+    pinned_checksums,
     setup_resources,
 )
 
@@ -894,3 +896,37 @@ class TestBranchAwareResourceSelection:
         })
         with pytest.raises(ValueError, match="Unknown branch"):
             setup_resources(rcfg, target_dir=tmp_path, branches={"d"})
+
+
+class TestPinnedChecksums:
+    """Reading pinned versions out of the resource catalogue."""
+
+    def test_reads_only_entries_that_pin_a_version(self, tmp_path: Path) -> None:
+        catalogue = tmp_path / "resources.yaml"
+        catalogue.write_text(
+            "resources:\n"
+            "  pinned_one:\n"
+            '    checksum: "sha256:abc"\n'
+            "  placeholder:\n"
+            '    checksum: "..."\n'
+            "  empty:\n"
+            '    checksum: ""\n'
+            "  absent: {}\n"
+        )
+        pinned = pinned_checksums(catalogue)
+        assert pinned == {"pinned_one": "sha256:abc"}
+
+    def test_missing_catalogue_pins_nothing(self, tmp_path: Path) -> None:
+        assert pinned_checksums(tmp_path / "nope.yaml") == {}
+
+    def test_the_shipped_catalogue_pins_the_drug_sources(self) -> None:
+        """The drug sources must stay pinned: results depend on which
+        download was used, and three of the four carry no version in their
+        URL.  ChEMBL is pinned by release instead (26 GB, immutable)."""
+        catalogue = default_resources_config()
+        if catalogue is None:  # an installed copy without configs/
+            pytest.skip("resource catalogue not shipped beside the package")
+        pinned = pinned_checksums(catalogue)
+        for name in ("pdsp_ki", "dgidb_interactions", "chembl_pubchem_unichem"):
+            assert name in pinned, f"{name} lost its pinned checksum"
+            assert pinned[name].startswith("sha256:")

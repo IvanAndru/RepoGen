@@ -8,6 +8,7 @@ and the exit code distinguishes "nothing can run" from "some branches can".
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,6 +63,7 @@ def _populate_all(tmp_path: Path) -> None:
     (res / "reference" / "chain.gz").write_text("x")
     (res / "drugs").mkdir(parents=True)
     (res / "drugs" / "chembl_35.db").write_text("x")
+    (res / "drugs" / "src1src22.txt.gz").write_text("x")
     (res / "pathways").mkdir(parents=True)
     (res / "pathways" / "c5.all.gmt").write_text("x")
     (res / "drug_signatures").mkdir(parents=True)
@@ -75,7 +77,28 @@ def _populate_all(tmp_path: Path) -> None:
     (res / "bin" / "magma").write_text("x")
 
 
+def _catalogue(tmp_path: Path, entries: dict[str, str]) -> Path:
+    """Write a resource catalogue pinning *entries* (name to checksum)."""
+    body = ["resources:"]
+    for name, checksum in entries.items():
+        body += [f"  {name}:", "    branches: [shared]", f'    checksum: "{checksum}"']
+    path = tmp_path / "resources_catalogue.yaml"
+    path.write_text("\n".join(body) + "\n")
+    return path
+
+
 class TestResourceChecks:
+    @pytest.fixture(autouse=True)
+    def _presence_only(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Most checks are about presence, so read no pinned versions.
+
+        Without this the tests below would be verified against the real
+        catalogue shipped with the repository, and their one-byte stand-in
+        files would fail for the wrong reason.  Pinning has its own tests.
+        """
+        monkeypatch.setattr("repogen.config.validate.pinned_checksums",
+                            lambda *args, **kwargs: {})
+
     def test_everything_missing_is_reported(self, tmp_path: Path) -> None:
         # mr.eqtl_sources defaults to a *relative* path, which would resolve
         # against the working directory (the repo, where it exists). Point it
@@ -152,6 +175,67 @@ class TestResourceChecks:
             summary = summarise_by_branch(check_resources(_config(tmp_path)))
         for branch, (n_ok, n_total) in summary.items():
             assert n_ok == n_total, f"{branch} not fully satisfied"
+
+    def test_unichem_mapping_is_checked(self, tmp_path: Path) -> None:
+        """Branch B matches on the CIDs this file fills, so its absence is
+        reported rather than left to a loader warning."""
+        _populate_all(tmp_path)
+        (tmp_path / "resources" / "drugs" / "src1src22.txt.gz").unlink()
+        with patch("repogen.config.validate.shutil.which", return_value="/usr/bin/tool"):
+            checks = check_resources(_config(tmp_path))
+        unichem = [c for c in checks if "UniChem" in c.name]
+        assert len(unichem) == 1
+        assert not unichem[0].ok
+
+
+class TestPinnedVersions:
+    """A resource whose catalogue entry pins a checksum is verified.
+
+    PDSP stands in for the pinned resources: it is checked only when the
+    config asks for it, so these tests name it in ``sources`` and write the
+    file themselves.
+    """
+
+    PRESENT = b"the copy the baseline was produced with"
+    DIGEST = hashlib.sha256(PRESENT).hexdigest()
+
+    def _checks(self, tmp_path: Path, catalogue: Path, *, present: bool = True):
+        _populate_all(tmp_path)
+        pdsp = tmp_path / "resources" / "drugs" / "pdsp_ki.csv"
+        if present:
+            pdsp.write_bytes(self.PRESENT)
+        cfg = _config(tmp_path, drug_enrichment={"sources": ["chembl", "pdsp"]})
+        with patch("repogen.config.validate.shutil.which", return_value="/usr/bin/tool"):
+            checks = check_resources(cfg, resources_config=catalogue)
+        return next(c for c in checks if c.name == "PDSP Ki database")
+
+    def test_matching_version_is_reported_as_verified(self, tmp_path: Path) -> None:
+        cat = _catalogue(tmp_path, {"pdsp_ki": f"sha256:{self.DIGEST}"})
+        check = self._checks(tmp_path, cat)
+        assert check.ok
+        assert "pinned version verified" in check.detail
+
+    def test_different_download_of_the_same_file_fails(self, tmp_path: Path) -> None:
+        """The failure this branch exists to catch: the file is present, but
+        it is not the copy the baseline was produced with."""
+        cat = _catalogue(tmp_path, {"pdsp_ki": "sha256:" + "0" * 64})
+        check = self._checks(tmp_path, cat)
+        assert not check.ok
+        assert "pinned version" in check.detail
+
+    def test_unpinned_resource_passes_on_presence(self, tmp_path: Path) -> None:
+        cat = _catalogue(tmp_path, {"pdsp_ki": ""})
+        check = self._checks(tmp_path, cat)
+        assert check.ok
+        assert "verified" not in check.detail
+
+    def test_missing_file_is_reported_as_missing_not_as_a_mismatch(
+        self, tmp_path: Path
+    ) -> None:
+        cat = _catalogue(tmp_path, {"pdsp_ki": "sha256:" + "0" * 64})
+        check = self._checks(tmp_path, cat, present=False)
+        assert not check.ok
+        assert "pinned version" not in check.detail
 
 
 class TestValidateCommand:

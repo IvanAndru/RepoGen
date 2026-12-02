@@ -6,6 +6,28 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `repogen validate` now reports whether a drug resource is the pinned
+  version, not only whether the file is there. The PDSP file, the DGIdb
+  download and the UniChem mapping carry a sha256 in
+  `configs/resources.yaml`, and a file that is present but does not match it
+  is reported as a failure, because a run using a different download of the
+  same file produces results that are not comparable with earlier ones.
+  ChEMBL stays pinned by its release number instead: releases are immutable
+  and the database is 26 GB, so hashing it on every check would cost minutes
+  for no added certainty.
+- `repogen validate` also checks for the UniChem mapping itself, which was
+  not checked before. It fills `drug_pubchem_cid`, and Branch B matches LINCS
+  compounds on those identifiers; without the file the loader logs a warning
+  and leaves the column empty, which changes Branch B's tested set silently.
+
+### Changed
+
+- `docs/data_requirements.md` no longer points at the PDSP database page,
+  which stopped resolving. The copy in use is identified by its pinned
+  checksum instead.
+
 ## [2.1.0] - 2026-11-20
 
 Branch C's drug layer judges each drug match by its evidence and by the

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from repogen.config.schema import PipelineConfig
+from repogen.data.resources import pinned_checksums, verify_checksum
 
 __all__ = ["ResourceCheck", "check_resources", "summarise_by_branch"]
 
@@ -35,11 +36,30 @@ class ResourceCheck:
     detail: str = ""
 
 
-def _file_check(name: str, branch: str, path: Path | None, *, detail: str = "") -> ResourceCheck:
+def _file_check(name: str, branch: str, path: Path | None, *, detail: str = "",
+                checksum: str | None = None) -> ResourceCheck:
+    """Report whether a file is present and, where pinned, the right version.
+
+    A resource whose catalogue entry pins a checksum is verified here, so a
+    run that would silently read a different download of the same file is
+    reported before it starts rather than after the results differ. A
+    resource with no pinned checksum is reported as present, with its
+    version unpinned, which is the state of most of the catalogue.
+    """
     if path is None:
         return ResourceCheck(name, branch, False, "(not configured)", detail)
     p = Path(path)
-    return ResourceCheck(name, branch, p.is_file(), str(p), detail)
+    if not p.is_file():
+        return ResourceCheck(name, branch, False, str(p), detail)
+    if checksum:
+        if not verify_checksum(p, checksum):
+            return ResourceCheck(
+                name, branch, False, str(p),
+                "present but does not match the pinned version; "
+                "results would not be comparable with the baseline",
+            )
+        detail = f"{detail}; pinned version verified" if detail else "pinned version verified"
+    return ResourceCheck(name, branch, True, str(p), detail)
 
 
 def _dir_check(name: str, branch: str, path: Path | None, *, detail: str = "") -> ResourceCheck:
@@ -67,11 +87,24 @@ def _tool_check(name: str, branch: str, candidates: list[str], *,
     return ResourceCheck(name, branch, False, "(not found on PATH)", detail)
 
 
-def check_resources(config: PipelineConfig) -> list[ResourceCheck]:
-    """Run every preflight check for *config* and return the results."""
+def check_resources(config: PipelineConfig, *,
+                    resources_config: Path | None = None) -> list[ResourceCheck]:
+    """Run every preflight check for *config* and return the results.
+
+    Args:
+        config: The pipeline configuration being checked.
+        resources_config: Resource catalogue to read pinned checksums from.
+            Defaults to the one shipped beside the package; passing it
+            explicitly keeps the check and ``setup-resources`` reading the
+            same catalogue.
+    """
     res = Path(config.resource_dir)
     ref = config.reference
     checks: list[ResourceCheck] = []
+    # Pinned versions, by catalogue name. Empty when the catalogue is not
+    # beside the package, in which case every check falls back to presence
+    # only rather than failing.
+    pinned = pinned_checksums(resources_config)
 
     # --- Shared: needed by any run --------------------------------------
     checks.append(_file_check("GWAS summary statistics", SHARED, config.study.gwas_input))
@@ -113,14 +146,29 @@ def check_resources(config: PipelineConfig) -> list[ResourceCheck]:
 
     # Optional drug sources are only required when the config asks for them.
     source_files = {
-        "pdsp": ("PDSP Ki database", res / "drugs" / "pdsp_ki.csv"),
-        "dgidb": ("DGIdb interactions", res / "drugs" / "dgidb_interactions.tsv"),
+        "pdsp": ("PDSP Ki database", res / "drugs" / "pdsp_ki.csv", "pdsp_ki"),
+        "dgidb": ("DGIdb interactions", res / "drugs" / "dgidb_interactions.tsv",
+                  "dgidb_interactions"),
     }
-    for source, (label, path) in source_files.items():
+    for source, (label, path, catalogue_name) in source_files.items():
         if source in config.drug_enrichment.sources:
             checks.append(
-                _file_check(label, BRANCH_A, path, detail=f"listed in drug_enrichment.sources")
+                _file_check(label, BRANCH_A, path, detail="listed in drug_enrichment.sources",
+                            checksum=pinned.get(catalogue_name))
             )
+
+    # The UniChem mapping fills drug_pubchem_cid, which Branch B matches
+    # LINCS compounds on. Without it the loader logs a warning and leaves
+    # the column empty, so a silent change in Branch B's tested set is the
+    # failure mode this check exists to prevent.
+    checks.append(
+        _file_check(
+            "UniChem ChEMBL to PubChem mapping", BRANCH_A,
+            res / "drugs" / "src1src22.txt.gz",
+            detail="fills drug_pubchem_cid; Branch B matches on it",
+            checksum=pinned.get("chembl_pubchem_unichem"),
+        )
+    )
 
     # --- Branch B -------------------------------------------------------
     sig_dir = res / "drug_signatures"
