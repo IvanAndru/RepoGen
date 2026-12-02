@@ -6,6 +6,25 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- The PDSP loader now reads the qualifier the file records beside each Ki,
+  instead of taking every number as an exact measurement. PDSP is a
+  screening panel, so about half of the rows reaching the drug table said
+  "Ki > 10000", meaning no binding was found up to 10 uM. Each of those was
+  stored as a measured Ki of 10000 nM, pChEMBL 5.0, at "high" confidence,
+  and became a drug-gene pair: a result reporting the absence of an
+  interaction was recorded as a weak interaction. Such a row now makes no
+  pair. A lower bound, "Ki < x", keeps its pair, because the drug does bind
+  at least that strongly, but carries no exact value. An export without a
+  qualifier column behaves as before.
+
+  Branch A's drug gene sets change, so its drug-gene and ATC results change;
+  PDSP target signatures change, so the collapse of PDSP duplicates and
+  therefore the tested-drug count and every q-value change. Branch C reports
+  fewer binders where one rested on a bound. Numbers are in the release
+  notes for the version this ships in.
+
 ### Added
 
 - `repogen validate` now reports whether a drug resource is the pinned

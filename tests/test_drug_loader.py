@@ -538,6 +538,75 @@ class TestLoadPdsp:
         assert abs(result.iloc[0]["pchembl_value"] - 9.0) < 0.01
 
 
+class TestPdspQualifiedKi:
+    """The file is a screening panel, so about half its rows are bounds.
+
+    An upper bound reports that no binding was found, which is the opposite
+    of a target claim, so it must not become a drug-gene pair carrying a
+    weak-but-real affinity.
+    """
+
+    def _csv(self, tmp_path: Path, body: str, header: str =
+             "Drug Name,Target,ki Note,Ki (nM),Species\n") -> Path:
+        path = tmp_path / "pdsp.csv"
+        path.write_text(header + body)
+        return path
+
+    def test_no_binding_found_makes_no_pair(self, tmp_path: Path) -> None:
+        csv_path = self._csv(
+            tmp_path,
+            "Clozapine,5-HT2A,=,4.0,Human\n"
+            "Clozapine,D2,>,10000.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["HTR2A"]
+
+    def test_lower_bound_keeps_its_pair_without_an_exact_value(
+        self, tmp_path: Path
+    ) -> None:
+        """"Ki < x" says the drug binds at least that strongly, so the pair
+        stands; the number is a bound and is not stored as a measurement."""
+        csv_path = self._csv(tmp_path, "Clozapine,5-HT2A,<,0.5,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert pd.isna(result.iloc[0]["pchembl_value"])
+        assert pd.isna(result.iloc[0]["affinity_value"])
+        assert result.iloc[0]["confidence"] == "medium"
+
+    def test_an_exact_value_at_the_bound_is_kept(self, tmp_path: Path) -> None:
+        """A genuine Ki of 10000 is a measurement, not a bound, and the two
+        are told apart by the qualifier rather than by the number."""
+        csv_path = self._csv(tmp_path, "Clozapine,5-HT2A,,10000.0,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert abs(result.iloc[0]["pchembl_value"] - 5.0) < 0.01
+
+    def test_an_export_without_the_column_is_read_as_before(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = self._csv(
+            tmp_path, "Clozapine,5-HT2A,4.0,Human\n",
+            header="Drug Name,Target,Ki (nM),Species\n",
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert abs(result.iloc[0]["pchembl_value"] - 8.4) < 0.01
+
+    def test_an_unrecognised_marker_is_read_as_exact(self, tmp_path: Path) -> None:
+        """An unexpected marker must not silently remove a measurement."""
+        csv_path = self._csv(tmp_path, "Clozapine,5-HT2A,~,4.0,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert result.iloc[0]["pchembl_value"] > 0
+
+    def test_every_row_bounded_returns_empty_without_crashing(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = self._csv(tmp_path, "Clozapine,5-HT2A,>,10000.0,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert result.empty
+
+
 class TestLoadDgidb:
     """Tests for DGIdb loading with edge cases."""
 
