@@ -36,10 +36,16 @@ record it came from. The rule, in full:
    measurements, that is the element at index ``(n - 1) // 2`` of the sorted
    values. For one measurement it is that measurement; for two it is the
    weaker; it is always an actual measurement, never an average of two, so
-   the record it came from can be named. The maximum is not used: it is
-   biased upward the more measurements a pair has, and public values for one
-   compound and target disagree by more than one log unit on a quarter of
-   pairs.
+   the record it came from can be named. For an even count this understates
+   the pair by half the gap between the two central measurements. That cost
+   is accepted because the value has to be one measurement for its record to
+   be nameable, and ``affinity_spread`` recovers the stronger one wherever
+   the tier holds one or two measurements. The maximum is not used: its
+   excess over a central value grows with the number of measurements, so a
+   pair's affinity would partly measure how often the pair was studied, and
+   it takes an upward recording error wherever one exists. Public values for
+   one compound and target disagree by more than one log unit on about a
+   quarter of pairs measured in different assays.
 5. Measurements that tie on the kept value are ordered by source (ChEMBL
    before PDSP) and then by record identifier, numerically, so the chosen
    record does not depend on the order the rows arrived in.
@@ -49,8 +55,8 @@ record it came from. The rule, in full:
    ``min_pchembl`` is a different setting, applied to the finished table.
 
 Everything the rule used is then written beside the value: its source,
-record, assay, assay type and relation, how many exact measurements the pair
-had and how far apart they were, the route by which the measurement reaches
+record, assay, assay type and relation, how many exact measurements of that
+tier the pair had and how far apart they were, the route by which it reaches
 the gene, and, where there is no value, which of four reasons that is
 (:data:`MISSING_REASONS`).
 
@@ -323,23 +329,24 @@ def select_per_pair(measurements: pd.DataFrame) -> pd.DataFrame:
         (m["affinity_relation"].astype(str) == "=") & m["pchembl_value"].notna()
     ].copy()
 
-    # How many exact measurements the pair had, and how far apart they were,
-    # over every tier: the spread is a statement about the evidence, not
-    # about the tier the value came from.
-    if exact.empty:
-        stats = pd.DataFrame(columns=["affinity_n", "affinity_spread"])
-    else:
-        grouped = exact.groupby(KEY, sort=False)["pchembl_value"]
-        stats = pd.DataFrame({
-            "affinity_n": grouped.size(),
-            "affinity_spread": (grouped.max() - grouped.min()).round(6),
-        })
-
     chosen = pd.DataFrame(columns=cols)
     if not exact.empty:
         best_tier = exact.groupby(KEY, sort=False)["_tier"].min().rename("_best_tier")
         exact = exact.join(best_tier, on=KEY)
         in_tier = exact[exact["_tier"] == exact["_best_tier"]].copy()
+
+        # How many measurements the kept value is the median of, and how far
+        # they disagree: both within the tier the value came from, so that the
+        # columns describe the value rather than the pair's evidence across
+        # types. A measurement of another type is a different quantity, since
+        # the Cheng-Prusoff relation makes an IC50 depend on its assay and
+        # pKi sits about 0.35 log units above pIC50 in ChEMBL, so a count and
+        # a spread over mixed types would report that offset as disagreement.
+        grouped = in_tier.groupby(KEY, sort=False)["pchembl_value"]
+        stats = pd.DataFrame({
+            "affinity_n": grouped.size(),
+            "affinity_spread": (grouped.max() - grouped.min()).round(6),
+        })
 
         in_tier = in_tier.sort_values(
             KEY + ["pchembl_value", "_source_rank", "_record_num", "_record_str"],
