@@ -267,6 +267,11 @@ def mechanism_rows_missing_from(table: pd.DataFrame, pairs: pd.DataFrame) -> pd.
     extra["action_type"] = extra["mechanism_action"]
     extra["source"] = "chembl"
     extra["confidence"] = "medium"
+    # These rows are curated mechanisms with no measurement in the table, so
+    # they say so rather than leaving the affinity columns blank without a
+    # reason (record 051).
+    extra["affinity_missing_reason"] = "mechanism_without_measurement"
+    extra["affinity_n"] = 0
     routes = extra[list(NEW_COLUMNS)].reset_index(drop=True)
     out = _finalize_schema(extra.drop(columns=list(NEW_COLUMNS)).reset_index(drop=True))
     out = pd.concat([out, routes], axis=1)

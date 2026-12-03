@@ -8,6 +8,35 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ### Fixed
 
+- The affinity a drug-gene pair reports is now chosen from every measurement
+  of that pair, in a step of its own, instead of being whatever the row that
+  survived de-duplication happened to carry. De-duplication ranks rows by
+  how many fields they fill and settled ties by the order the rows arrived
+  in, so the kept value was neither the strongest measurement nor any stated
+  statistic, and it could differ between two runs of the same data on
+  different machines: a local run and a cluster run of one release differed
+  in the affinity of 1,056 pairs, and shuffling the input moved a value on
+  7,656.
+
+  The rule is now written down and tested. Equilibrium constants (Kd, Ki)
+  are used where a pair has any, otherwise IC50, otherwise EC50, since an
+  IC50 depends on assay conditions and is not interchangeable with a Ki, and
+  types are never averaged together. Within the type used, the value kept is
+  the lower median of the pair's exact measurements: one measurement that
+  exists, rather than the maximum, which is biased upward the more
+  measurements a pair has. Censored values never enter the statistic. Every
+  remaining tie is settled by source and then by record identifier, so no
+  result depends on row order. A pair's clinical phase is now the highest
+  its rows carry rather than the surviving row's, and the table's rows come
+  out in a fixed order.
+
+  Affinity values change wherever a pair has more than one measurement,
+  usually downward, so Branch A's reported `mean_pchembl` and drug ordering
+  change, a small number of drugs cross Branch A's clinical-phase floor and
+  so enter or leave its tested set, and Branch C can gain or lose binders
+  near a potency floor. Numbers are in the release notes for the version
+  this ships in.
+
 - The PDSP loader now reads the qualifier the file records beside each Ki,
   instead of taking every number as an exact measurement. PDSP is a
   screening panel, so about half of the rows reaching the drug table said
@@ -26,6 +55,21 @@ All notable changes to RepoGen are recorded here. The format follows
   notes for the version this ships in.
 
 ### Added
+
+- Nine columns in the drug table say where each affinity came from and why
+  one is absent: `affinity_source`, `affinity_record_id`,
+  `affinity_assay_id`, `affinity_assay_type` and `affinity_relation` name
+  the measurement; `affinity_n` and `affinity_spread` give the number of
+  exact measurements the pair had and their range in log units;
+  `affinity_route` records how a measurement reaches the gene; and
+  `affinity_missing_reason` gives one of `source_without_affinity`,
+  `censored_only`, `mechanism_without_measurement` or `no_measurement`.
+  Nothing in the pipeline reads them; they are there so that a value can be
+  traced to its record and so that a missing value can be told apart from a
+  value of zero evidence. Four columns written since 2.1.0
+  (`dgidb_sources`, `target_route`, `mechanism_action`,
+  `mechanism_direction`) are also now listed in the schema's optional
+  columns, where they were missing.
 
 - `repogen validate` now reports whether a drug resource is the pinned
   version, not only whether the file is there. The PDSP file, the DGIdb

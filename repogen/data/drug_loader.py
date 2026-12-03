@@ -31,6 +31,11 @@ from typing import Iterable, Optional
 import numpy as np
 import pandas as pd
 
+from repogen.data.drug_affinity import (
+    annotate_with_affinity,
+    load_affinity_measurements,
+    measurements_frame,
+)
 from repogen.data.gene_id_converter import GeneIDConverter
 from repogen.data.schemas import validate_dataframe
 from repogen.utils.constants import (
@@ -401,12 +406,31 @@ def load_drug_targets(
             )
             chembl_name_index = None
 
+    # Every ChEMBL measurement the pair query could have used, for the
+    # per-pair affinity reduction (records 050, 051).  It is read with the
+    # same parent map the rows are rewritten with, so a measurement and its
+    # pair agree on the drug identifier; without the index, or with
+    # unification off, neither side is rewritten.
+    affinity_measurements: Optional[pd.DataFrame] = None
+    if "chembl" in sources and chembl_sqlite is not None:
+        parent_map = None
+        if chembl_name_index is not None and parent_salt_unification:
+            parent_map = chembl_name_index.parent_chembl_id_of_cid
+        affinity_measurements = load_affinity_measurements(
+            chembl_sqlite,
+            gene_id_converter,
+            target_type_filter=target_type_filter,
+            parent_map=parent_map,
+            min_pchembl=min_pchembl,
+        )
+
     result = merge_sources(
         dataframes,
         gene_id_converter=gene_id_converter,
         chembl_name_index=chembl_name_index,
         parent_salt_unification=parent_salt_unification,
         annotate_dgidb_sources=annotate_dgidb_sources,
+        affinity_measurements=affinity_measurements,
     )
 
     if result.empty:
@@ -1285,16 +1309,34 @@ def load_chembl(
 
 
 def _best_affinity_per_pair(df_aff: pd.DataFrame) -> pd.DataFrame:
-    """Keep the highest-potency affinity measurement per drug-target pair.
+    """Keep the highest-potency affinity measurement per molecule and target.
 
-    The affinity query is pre-sorted by pchembl_value DESC, so the first
-    row per group is the best.
+    This decides which rows the mechanism join sees, and so which pairs
+    exist at all under ``chembl_scope="mechanism_or_affinity"``; it no
+    longer decides the affinity a pair reports, which
+    :mod:`repogen.data.drug_affinity` reduces per pair after
+    de-duplication over every measurement (records 050, 051).
+
+    Rows tied on pChEMBL are ordered by their own measurement type, value
+    and unit rather than by the order they arrived in, so the row that
+    survives does not depend on the input order (record 050). Rows that tie on those too are identical in
+    every column this keeps.
     """
     if df_aff.empty:
         return df_aff
+    tie_cols = [
+        c for c in ("affinity_type", "affinity_value", "affinity_unit",
+                    "max_phase", "drug_name")
+        if c in df_aff.columns
+    ]
+    sort_cols = ["pchembl_value"] + tie_cols
     return (
         df_aff
-        .sort_values("pchembl_value", ascending=False)
+        .sort_values(
+            sort_cols,
+            ascending=[False] + [True] * len(tie_cols),
+            kind="stable",
+        )
         .drop_duplicates(subset=["chembl_id", "uniprot_id"], keep="first")
         .rename(columns={"chembl_id": "drug_chembl_id"})
     )
@@ -1659,6 +1701,13 @@ def load_pdsp(
         "max_phase": 0,
         "source": "pdsp",
         "confidence": np.where(df["pchembl_value"].notna(), "high", "medium"),
+        # Transient, for the per-pair affinity reduction (records 050, 051):
+        # which row of the file this is and whether its Ki is exact. Both
+        # leave the rows in :func:`merge_sources` before de-duplication
+        # ranks them, as the DGIdb claim columns do, so neither can change
+        # which row survives.
+        "_pdsp_number": _pdsp_row_ids(df, col_map.get("number")).values,
+        "_pdsp_relation": qualifier.values,
     })
 
     if gene_id_converter is not None and not result.empty:
@@ -1668,6 +1717,35 @@ def load_pdsp(
 
     logger.info("PDSP loading complete: %d records", len(result))
     return result
+
+
+def _pdsp_row_ids(df: pd.DataFrame, number_col: Optional[str]) -> pd.Series:
+    """Each kept row's identifier in the file, for record 051's provenance.
+
+    The export's own ``Number`` where it has one and the values identify
+    rows uniquely; otherwise the row's position in the file, written as
+    ``row:<n>``, so a value can always be found again even in an export
+    that numbers nothing.
+    """
+    fallback = pd.Series("row:" + df.index.astype(str), index=df.index)
+    if not number_col or number_col not in df.columns:
+        logger.info(
+            "PDSP export has no row-identifier column; affinity provenance "
+            "will name rows by position in the file"
+        )
+        return fallback
+    raw = df[number_col]
+    ids = raw.astype(str).str.strip()
+    ids = ids.where(raw.notna() & (ids != ""), other=pd.NA)
+    n_dup = int(ids.duplicated(keep=False).sum())
+    if ids.isna().any() or n_dup:
+        logger.warning(
+            "PDSP column %r does not identify rows uniquely (%d blank, %d "
+            "duplicated of %d kept rows); naming rows by position instead",
+            number_col, int(ids.isna().sum()), n_dup, len(ids),
+        )
+        return fallback
+    return ids
 
 
 def _pdsp_qualifiers(df: pd.DataFrame, qualifier_col: Optional[str]) -> pd.Series:
@@ -1701,6 +1779,11 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
     # shipped export calls it "ki Note" and fills it with ">" or "<".
     qualifier_candidates = ["ki note", "ki_note", "ki qualifier", "qualifier",
                             "relation", "note"]
+    # The file's own row identifier, which record 051 keeps beside a PDSP
+    # value so the measurement can be found again. The shipped export calls
+    # it "Number"; an export without it falls back to the row's position.
+    number_candidates = ["number", "no", "no.", "id", "row", "row_id",
+                         "record", "record_id"]
 
     drug_col = _first_match(cols_lower, drug_candidates)
     target_col = _first_match(cols_lower, target_candidates)
@@ -1714,6 +1797,7 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
         "ki": _first_match(cols_lower, ki_candidates),
         "species": _first_match(cols_lower, species_candidates),
         "qualifier": _first_match(cols_lower, qualifier_candidates),
+        "number": _first_match(cols_lower, number_candidates),
     }
 
 
@@ -2172,6 +2256,7 @@ def merge_sources(
     chembl_name_index: Optional[ChemblNameIndex] = None,
     parent_salt_unification: bool = True,
     annotate_dgidb_sources: bool = False,
+    affinity_measurements: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
     """Merge drug-target records from multiple sources.
 
@@ -2208,6 +2293,13 @@ def merge_sources(
             The claims are taken off the DGIdb rows before
             de-duplication, so every other column is the same as with
             ``False``.
+        affinity_measurements: Every admitted ChEMBL measurement, from
+            :func:`repogen.data.drug_affinity.load_affinity_measurements`.
+            The per-pair affinity reduction (records 050, 051) runs after
+            de-duplication over these together with the PDSP rows' own
+            measurements. Omitted, the reduction still runs on the PDSP
+            measurements alone, so a pair whose only evidence is ChEMBL
+            keeps no value: pass the table whenever ChEMBL is loaded.
 
     Returns:
         Unified DataFrame conforming to DrugTargetRecord schema.
@@ -2230,6 +2322,12 @@ def merge_sources(
 
     if not chembl_df.empty and not pdsp_df.empty:
         pdsp_df = _match_pdsp_to_chembl(pdsp_df, chembl_df)
+
+    # Each PDSP row is a measurement; its row identifier and relation leave
+    # the rows here, with the drug identifiers already matched to ChEMBL.
+    pdsp_measurements = pd.DataFrame()
+    if not pdsp_df.empty:
+        pdsp_df, pdsp_measurements = _take_pdsp_measurements(pdsp_df)
 
     if chembl_name_index is not None and not dgidb_df.empty:
         dgidb_df = _match_dgidb_to_chembl(dgidb_df, chembl_name_index)
@@ -2277,12 +2375,37 @@ def merge_sources(
         combined = _canonicalize_to_parent_chembl_id(
             combined, chembl_name_index,
         )
+        pmap = chembl_name_index.parent_chembl_id_of_cid
         if not dgidb_claims.empty:
-            pmap = chembl_name_index.parent_chembl_id_of_cid
             cids = dgidb_claims["drug_chembl_id"].astype(object).astype(str)
             dgidb_claims["drug_chembl_id"] = cids.map(pmap).fillna(cids).values
+        if not pdsp_measurements.empty:
+            # The same rewrite the rows get, so a measurement and its pair
+            # agree on the drug identifier by construction.
+            cids = pdsp_measurements["drug_chembl_id"].astype(object).astype(str)
+            pdsp_measurements["drug_chembl_id"] = cids.map(pmap).fillna(cids).values
+
+    if (
+        not chembl_df.empty
+        and (affinity_measurements is None or affinity_measurements.empty)
+    ):
+        logger.warning(
+            "ChEMBL rows are present but no measurement table was passed: "
+            "the per-pair affinity reduction has nothing to choose from, so "
+            "pairs whose only evidence is ChEMBL will carry no affinity "
+            "value. Pass affinity_measurements from "
+            "drug_affinity.load_affinity_measurements()"
+        )
 
     combined = _deduplicate_records(combined)
+
+    # The affinity of each pair, chosen from every measurement of that pair
+    # rather than from the row that happened to survive, and the record it
+    # came from (records 050, 051).
+    combined = annotate_with_affinity(
+        combined,
+        measurements_frame(affinity_measurements, pdsp_measurements),
+    )
 
     if chembl_name_index is not None:
         loaded_ids: Optional[set[str]] = None
@@ -2321,6 +2444,45 @@ def _take_dgidb_claims(dgidb_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFra
         "dgidb_raw_type": dgidb_df["_dgidb_raw_type"].values,
     })
     return dgidb_df.drop(columns=list(_DGIDB_CLAIM_COLS)), claims
+
+
+_PDSP_MEASUREMENT_COLS = ("_pdsp_number", "_pdsp_relation")
+
+
+def _take_pdsp_measurements(pdsp_df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split the PDSP rows' measurement identity off the rows themselves.
+
+    Every PDSP row is one measurement, so the rows are the measurement
+    table; what the table needs and the rows must not carry is the file's
+    row identifier and the Ki's relation. Taken off here, after the drug
+    identifiers are matched to ChEMBL and before de-duplication ranks rows
+    by how many fields they fill, exactly as :func:`_take_dgidb_claims`
+    does, so adding them cannot change which row survives.
+
+    Returns the rows without the two columns and a measurement table in
+    :data:`repogen.data.drug_affinity.MEASUREMENT_COLUMNS`.
+    """
+    present = [c for c in _PDSP_MEASUREMENT_COLS if c in pdsp_df.columns]
+    if len(present) < len(_PDSP_MEASUREMENT_COLS):
+        return pdsp_df.drop(columns=present), pd.DataFrame()
+    measurements = pd.DataFrame({
+        "drug_chembl_id": pdsp_df["drug_chembl_id"].astype(str).values,
+        "gene_symbol": pdsp_df["gene_symbol"].astype(str).values,
+        "affinity_source": "pdsp",
+        "affinity_record_id": pdsp_df["_pdsp_number"].astype(str).values,
+        "affinity_assay_id": None,
+        "affinity_assay_type": None,
+        "affinity_relation": pdsp_df["_pdsp_relation"].values,
+        "affinity_type": pdsp_df.get("affinity_type", "Ki"),
+        "affinity_value": pd.to_numeric(
+            pdsp_df.get("affinity_value"), errors="coerce"
+        ).values,
+        "affinity_unit": pdsp_df.get("affinity_unit", "nM"),
+        "pchembl_value": pd.to_numeric(
+            pdsp_df.get("pchembl_value"), errors="coerce"
+        ).values,
+    })
+    return pdsp_df.drop(columns=list(_PDSP_MEASUREMENT_COLS)), measurements
 
 
 def _attach_dgidb_sources(result: pd.DataFrame, claims: pd.DataFrame) -> pd.DataFrame:
@@ -2653,6 +2815,42 @@ def _merge_list_values(series: pd.Series) -> list | None:
 
 _TARGET_SOURCE_FAMILY: frozenset[str] = frozenset({"chembl", "pdsp", "dgidb"})
 
+#: Sources in the order de-duplication prefers them when two rows of a pair
+#: fill the same number of fields (record 050). ChEMBL
+#: first because its rows are the ones carrying curated mechanisms.
+_SOURCE_ORDER: tuple[str, ...] = ("chembl", "pdsp", "dgidb", "creeds", "dsigdb")
+
+
+def _dedup_sort_keys(df: pd.DataFrame) -> pd.DataFrame:
+    """The tie-break columns that give de-duplication a total order.
+
+    Richness decides first, as it always has. Where rows tie on it the
+    order was the order the rows arrived in, which made the surviving row,
+    and so the pair's interaction type, phase and affinity, depend on the
+    machine and on the input (record 050; phase 1 measured 751 pairs whose
+    interaction type moved when the input rows were shuffled). The keys
+    here are source, in :data:`_SOURCE_ORDER`, and then the row's own
+    values as text. Two rows that tie on all three are the same row in
+    every column that is kept, so which of them survives cannot be
+    observed.
+    """
+    rank = {name: i for i, name in enumerate(_SOURCE_ORDER)}
+    first_token = (
+        df["source"].fillna("").astype(str).str.lower()
+        .str.split(",").str[0].str.strip()
+    )
+    out = pd.DataFrame(index=df.index)
+    out["_source_rank"] = first_token.map(rank).fillna(len(rank)).astype(int)
+    value_cols = [c for c in df.columns if c not in ("_richness", "source")]
+    content = pd.Series("", index=df.index)
+    # ``repr`` per cell rather than a frame-wide cast: the columns hold
+    # lists, nullable integers and floats beside strings, and only an
+    # elementwise call is guaranteed to give text for all of them.
+    for col in value_cols:
+        content = content + "|" + df[col].map(repr).astype(str)
+    out["_content"] = content
+    return out
+
 
 def _deduplicate_records(df: pd.DataFrame) -> pd.DataFrame:
     """Deduplicate drug-gene pairs, keeping the richest record.
@@ -2685,13 +2883,34 @@ def _deduplicate_records(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     df["_richness"] = df.notna().sum(axis=1)
 
+    # The rows of pairs that appear more than once are the only ones whose
+    # order can decide anything, so the tie-break keys are built for those
+    # alone: on a full ChEMBL load that is a small part of the table.
+    duplicated = df.duplicated(subset=key_cols, keep=False)
+    if duplicated.any():
+        keys = _dedup_sort_keys(df.loc[duplicated])
+        order = keys.sort_values(["_source_rank", "_content"], kind="stable").index
+        ordered = df.loc[duplicated].loc[order]
+        df = pd.concat([df.loc[~duplicated], ordered], sort=False)
+
     groups = []
     for _, group in df.groupby(key_cols, sort=False):
         if len(group) == 1:
             groups.append(group.iloc[0])
             continue
 
-        best = group.sort_values("_richness", ascending=False).iloc[0].copy()
+        group = group.sort_values("_richness", ascending=False, kind="stable")
+        best = group.iloc[0].copy()
+
+        # The clinical phase of a pair is the highest its rows carry, not
+        # the surviving row's (record 050). A salt record
+        # at phase 0 beside its parent at phase 4 used to give the pair
+        # whichever row filled more fields, and Branch A filters drugs on a
+        # per-drug maximum of this column.
+        if "max_phase" in group.columns:
+            phases = pd.to_numeric(group["max_phase"], errors="coerce")
+            if phases.notna().any():
+                best["max_phase"] = int(phases.max())
 
         # Tokenise per-row so compound source
         # strings (e.g. "chembl,dgidb" merged in an earlier dedup
@@ -2724,6 +2943,13 @@ def _deduplicate_records(df: pd.DataFrame) -> pd.DataFrame:
     result = pd.DataFrame(groups).reset_index(drop=True)
     result = result.drop(columns=["_richness"], errors="ignore")
 
+    # The table's row order is part of its determinism: it decides which of
+    # several tied drugs a reader of the enrichment metadata sees as the
+    # top one, and which drug represents a collapsed PDSP signature
+    # (record 010). The pair key is unique here, so sorting on it is a
+    # total order.
+    result = result.sort_values(key_cols, kind="stable").reset_index(drop=True)
+
     logger.info(
         "Deduplication: %d -> %d records", len(df), len(result),
     )
@@ -2752,6 +2978,16 @@ def _finalize_schema(df: pd.DataFrame) -> pd.DataFrame:
         "affinity_value": float,
         "affinity_type": str,
         "affinity_unit": str,
+        # Where the affinity came from, and why it is absent (record 051).
+        "affinity_source": str,
+        "affinity_record_id": str,
+        "affinity_assay_id": str,
+        "affinity_assay_type": str,
+        "affinity_relation": str,
+        "affinity_n": "Int64",
+        "affinity_spread": float,
+        "affinity_route": str,
+        "affinity_missing_reason": str,
         "max_phase": int,
         "atc_codes": object,
         "indication_mesh": object,
