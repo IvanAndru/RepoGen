@@ -226,6 +226,49 @@ class TestTheRule:
         assert kept.loc[("CHEMBL2", "HTR2A"), "pchembl_value"] == 8.0
 
 
+class TestTheCountAndSpreadDescribeTheKeptTier:
+    """What the value is the median of, not what the pair holds in total.
+
+    A pair with one Ki and ten IC50 values would otherwise report eleven
+    measurements beside a single Ki, and a spread made mostly of the offset
+    between the two types.
+    """
+
+    def test_measurements_of_a_lower_tier_are_not_counted(self) -> None:
+        m = _frame(
+            _measurement(record="1", atype="Ki", pchembl=8.0),
+            _measurement(record="2", atype="IC50", pchembl=5.0),
+            _measurement(record="3", atype="IC50", pchembl=6.0),
+            _measurement(record="4", atype="IC50", pchembl=9.0),
+        )
+        kept = select_per_pair(m)
+        assert kept.iloc[0]["pchembl_value"] == 8.0
+        assert kept.iloc[0]["affinity_n"] == 1
+        assert kept.iloc[0]["affinity_spread"] == pytest.approx(0.0)
+
+    def test_the_spread_is_over_the_kept_tier_only(self) -> None:
+        m = _frame(
+            _measurement(record="1", atype="Ki", pchembl=7.0),
+            _measurement(record="2", atype="Ki", pchembl=8.0),
+            _measurement(record="3", atype="IC50", pchembl=4.0),
+            _measurement(record="4", atype="IC50", pchembl=10.0),
+        )
+        kept = select_per_pair(m)
+        assert kept.iloc[0]["pchembl_value"] == 7.0
+        assert kept.iloc[0]["affinity_n"] == 2
+        assert kept.iloc[0]["affinity_spread"] == pytest.approx(1.0)
+
+    def test_the_spread_recovers_the_stronger_of_two(self) -> None:
+        """The docstring's claim, as a test: the even-count cost is undoable."""
+        m = _frame(
+            _measurement(record="1", atype="Ki", pchembl=6.4),
+            _measurement(record="2", atype="Ki", pchembl=7.9),
+        )
+        row = select_per_pair(m).iloc[0]
+        assert row["pchembl_value"] == pytest.approx(6.4)
+        assert row["pchembl_value"] + row["affinity_spread"] == pytest.approx(7.9)
+
+
 class TestProvenanceAndAbsence:
     """Every value says where it came from, every absence says why (051)."""
 
@@ -397,7 +440,9 @@ class TestMeasurementsFromChembl:
         # Ki 8.0, 6.0 and the salt's 7.0; the IC50 is a lower tier.
         assert kept.iloc[0]["pchembl_value"] == 7.0
         assert kept.iloc[0]["affinity_record_id"] == "4"
-        assert kept.iloc[0]["affinity_n"] == 4
+        # Three Ki values, so three: the count is of the tier the value came
+        # from, and the IC50 is not one of the values it is the median of.
+        assert kept.iloc[0]["affinity_n"] == 3
 
     def test_a_kept_value_is_the_pchembl_of_the_activity_it_names(self, tmp_path: Path) -> None:
         db = _affinity_db(tmp_path)
@@ -596,7 +641,9 @@ class TestEdges:
         )
         kept = select_per_pair(m)
         assert kept.iloc[0]["affinity_type"] == "EC50"
-        assert kept.iloc[0]["affinity_n"] == 2
+        # The unknown type is ranked last, so the EC50 is the only
+        # measurement in the kept tier.
+        assert kept.iloc[0]["affinity_n"] == 1
 
     def test_measurements_frame_aligns_sources_with_different_columns(self) -> None:
         a = _frame(_measurement(record="1"))

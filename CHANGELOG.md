@@ -60,7 +60,8 @@ All notable changes to RepoGen are recorded here. The format follows
   one is absent: `affinity_source`, `affinity_record_id`,
   `affinity_assay_id`, `affinity_assay_type` and `affinity_relation` name
   the measurement; `affinity_n` and `affinity_spread` give the number of
-  exact measurements the pair had and their range in log units;
+  exact measurements of that measurement's own type and their range in log
+  units;
   `affinity_route` records how a measurement reaches the gene; and
   `affinity_missing_reason` gives one of `source_without_affinity`,
   `censored_only`, `mechanism_without_measurement` or `no_measurement`.

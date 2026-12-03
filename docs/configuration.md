@@ -162,12 +162,15 @@ concentration and is not comparable with a Ki; types are never mixed into
 one number. Within the type used, the value kept is the lower median of the
 pair's exact measurements, so it is always one measurement that actually
 exists and can be named, and not the strongest of several, which is biased
-upward the more measurements a pair has. `affinity_source`,
+upward the more measurements a pair has. For an even number of measurements
+the lower median is the weaker of the two central ones, which understates
+the pair by half the gap between them; the spread below recovers it. `affinity_source`,
 `affinity_record_id`, `affinity_assay_id` and `affinity_assay_type` name
 that measurement; `affinity_relation` says whether it is exact or a bound;
-`affinity_n` and `affinity_spread` say how many exact measurements the pair
-had and how far apart they were, which is how much weight the value can
-bear. Where a pair has no value, `affinity_missing_reason` says why, as one
+`affinity_n` and `affinity_spread` say how many exact measurements of the
+type used the pair had and how far apart they were, so they describe the
+value rather than the pair: a pair with one Ki and ten IC50 values reports
+one measurement, because that is what the kept value is the median of. Where a pair has no value, `affinity_missing_reason` says why, as one
 of `source_without_affinity` (the source does not measure affinity, as
 DGIdb does not), `censored_only` (every measurement was a bound),
 `mechanism_without_measurement` or `no_measurement`. A pair is only ever
@@ -175,7 +178,8 @@ given a value from a source it already rests on, so a pair known only to
 DGIdb stays without one. A pair can gain a value it did not report before,
 where the measurement was on another salt of the drug or on another
 accession of the gene and the row carrying it was not the row that
-survived; `affinity_n` says how much evidence stands behind every value.
+survived; `affinity_n` says how many measurements of the kept type stand
+behind the value.
 
 `min_pchembl` here filters pairs in Branch A after the table is built, as
 it always has, and the table's own value is unfiltered. The loader takes
