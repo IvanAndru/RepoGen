@@ -154,6 +154,35 @@ are excluded by default rather than corrected for afterwards.
 under separate IDs. Without it, one drug can appear several times and dilute
 its own enrichment signal.
 
+The affinity a drug-gene pair reports is chosen from every measurement of
+that pair rather than taken from one of its source rows. Equilibrium
+constants (Kd, Ki) are used where the pair has any, otherwise IC50,
+otherwise EC50, because an IC50 depends on the assay's substrate
+concentration and is not comparable with a Ki; types are never mixed into
+one number. Within the type used, the value kept is the lower median of the
+pair's exact measurements, so it is always one measurement that actually
+exists and can be named, and not the strongest of several, which is biased
+upward the more measurements a pair has. `affinity_source`,
+`affinity_record_id`, `affinity_assay_id` and `affinity_assay_type` name
+that measurement; `affinity_relation` says whether it is exact or a bound;
+`affinity_n` and `affinity_spread` say how many exact measurements the pair
+had and how far apart they were, which is how much weight the value can
+bear. Where a pair has no value, `affinity_missing_reason` says why, as one
+of `source_without_affinity` (the source does not measure affinity, as
+DGIdb does not), `censored_only` (every measurement was a bound),
+`mechanism_without_measurement` or `no_measurement`. A pair is only ever
+given a value from a source it already rests on, so a pair known only to
+DGIdb stays without one. A pair can gain a value it did not report before,
+where the measurement was on another salt of the drug or on another
+accession of the gene and the row carrying it was not the row that
+survived; `affinity_n` says how much evidence stands behind every value.
+
+`min_pchembl` here filters pairs in Branch A after the table is built, as
+it always has, and the table's own value is unfiltered. The loader takes
+the same floor as `--min-pchembl`, where it applies to each measurement
+before the choice is made; the workflow does not pass it, so the two are
+not the same setting.
+
 `phase_filter_scope` exists because clinical phase is a ChEMBL field. Applying
 a phase cutoff `global`ly silently discards every PDSP and DGIdb drug, since
 they have no phase to compare. Use `chembl_only` to filter ChEMBL by phase

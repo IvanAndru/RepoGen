@@ -114,6 +114,16 @@ class DrugTargetRecordRow(BaseModel):
     affinity_value: Optional[float] = None
     affinity_type: Optional[str] = None
     affinity_unit: Optional[str] = None
+    # Which measurement the affinity is, and why there is none (record 051).
+    affinity_source: Optional[str] = None
+    affinity_record_id: Optional[str] = None
+    affinity_assay_id: Optional[str] = None
+    affinity_assay_type: Optional[str] = None
+    affinity_relation: Optional[str] = None
+    affinity_n: Optional[int] = None
+    affinity_spread: Optional[float] = None
+    affinity_route: Optional[str] = None
+    affinity_missing_reason: Optional[str] = None
     max_phase: int
     atc_codes: Optional[list[str]] = None
     indication_mesh: Optional[list[str]] = None
@@ -153,11 +163,27 @@ DRUG_TARGET_OPTIONAL: dict[str, type] = {
     "affinity_value": float,
     "affinity_type": str,
     "affinity_unit": str,
+    "affinity_source": str,
+    "affinity_record_id": str,
+    "affinity_assay_id": str,
+    "affinity_assay_type": str,
+    "affinity_relation": str,
+    "affinity_n": int,
+    "affinity_spread": float,
+    "affinity_route": str,
+    "affinity_missing_reason": str,
     "atc_codes": object,
     "indication_mesh": object,
     "molecule_type": str,
     "is_withdrawn": bool,
     "source_pmids": object,
+    # Written after the schema is finalised, by the drug-loader CLI
+    # (records 042, 044, 045, 047); in the row model since 2.1.0 and
+    # missing from this list until the drug property audit (criterion A12).
+    "dgidb_sources": object,
+    "target_route": str,
+    "mechanism_action": str,
+    "mechanism_direction": str,
 }
 
 

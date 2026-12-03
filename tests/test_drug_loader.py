@@ -1788,7 +1788,12 @@ class TestFinalizeSchemaStrict:
             "drug_smiles", "gene_symbol", "gene_ensembl_id", "gene_uniprot_id",
             "gene_entrez_id", "interaction_type", "action_type",
             "mechanism_of_action", "pchembl_value", "affinity_value",
-            "affinity_type", "affinity_unit", "max_phase", "atc_codes",
+            "affinity_type", "affinity_unit",
+            # Affinity provenance (record 051).
+            "affinity_source", "affinity_record_id", "affinity_assay_id",
+            "affinity_assay_type", "affinity_relation", "affinity_n",
+            "affinity_spread", "affinity_route", "affinity_missing_reason",
+            "max_phase", "atc_codes",
             "indication_mesh", "molecule_type", "is_withdrawn", "source",
             "confidence", "source_pmids",
         }
@@ -2916,3 +2921,95 @@ class TestExpressionMatcher:
         # to resolve through an empty index, so it stays.
         assert out.loc[0, "drug_chembl_id"] == "CHEMBL83"
         assert out.loc[1, "drug_chembl_id"] == "CREEDS_unknown"
+
+
+class TestDeduplicationIsOrderIndependent:
+    """De-duplication's survivor and the pair's phase (record 050)."""
+
+    @staticmethod
+    def _parent_and_salt() -> pd.DataFrame:
+        return pd.DataFrame({
+            "drug_name": ["drug A", "drug A salt"],
+            "drug_chembl_id": ["CHEMBL1", "CHEMBL1"],
+            "gene_symbol": ["HTR2A", "HTR2A"],
+            "interaction_type": ["antagonist", "other"],
+            "max_phase": [0, 4],
+            "source": ["chembl", "chembl"],
+            "confidence": ["high", "medium"],
+            "mechanism_of_action": ["5-HT2A antagonist", None],
+            "atc_codes": [["N05AH01"], None],
+        })
+
+    def test_the_pair_takes_the_highest_phase_its_rows_carry(self) -> None:
+        out = _deduplicate_records(self._parent_and_salt())
+        assert len(out) == 1
+        assert out.iloc[0]["max_phase"] == 4
+
+    def test_the_phase_does_not_depend_on_which_row_comes_first(self) -> None:
+        rows = self._parent_and_salt()
+        first = _deduplicate_records(rows)
+        later = _deduplicate_records(rows.iloc[::-1].reset_index(drop=True))
+        assert first.iloc[0]["max_phase"] == later.iloc[0]["max_phase"] == 4
+
+    def test_the_surviving_row_does_not_depend_on_the_input_order(self) -> None:
+        """Two rows that fill the same number of fields, in both orders."""
+        rows = pd.DataFrame({
+            "drug_name": ["drug A", "drug A"],
+            "drug_chembl_id": ["CHEMBL1", "CHEMBL1"],
+            "gene_symbol": ["HTR2A", "HTR2A"],
+            "interaction_type": ["antagonist", "agonist"],
+            "max_phase": [4, 4],
+            "source": ["pdsp", "chembl"],
+            "confidence": ["medium", "medium"],
+        })
+        first = _deduplicate_records(rows)
+        later = _deduplicate_records(rows.iloc[::-1].reset_index(drop=True))
+        pd.testing.assert_frame_equal(first, later)
+        # ChEMBL outranks PDSP when the rows are equally rich, so the
+        # curated interaction type is the one that survives.
+        assert first.iloc[0]["interaction_type"] == "agonist"
+
+    def test_the_rows_come_out_in_a_fixed_order(self) -> None:
+        rows = pd.DataFrame({
+            "drug_name": ["b", "a", "c"],
+            "drug_chembl_id": ["CHEMBL2", "CHEMBL1", "CHEMBL3"],
+            "gene_symbol": ["B", "A", "C"],
+            "interaction_type": ["other"] * 3,
+            "max_phase": [0, 0, 0],
+            "source": ["chembl"] * 3,
+            "confidence": ["low"] * 3,
+        })
+        out = _deduplicate_records(rows)
+        assert out["drug_chembl_id"].tolist() == ["CHEMBL1", "CHEMBL2", "CHEMBL3"]
+        shuffled = _deduplicate_records(rows.sample(frac=1.0, random_state=7))
+        pd.testing.assert_frame_equal(out, shuffled)
+
+
+class TestBestAffinityPerPairDeterminism:
+    """The molecule-level reduction no longer depends on row order."""
+
+    @staticmethod
+    def _tied() -> pd.DataFrame:
+        return pd.DataFrame({
+            "chembl_id": ["CHEMBL1"] * 3,
+            "uniprot_id": ["P28223"] * 3,
+            "drug_name": ["drug A"] * 3,
+            "max_phase": [4, 4, 4],
+            "affinity_type": ["Ki", "IC50", "Kd"],
+            "affinity_value": [10.0, 10.0, 10.0],
+            "affinity_unit": ["nM"] * 3,
+            "pchembl_value": [8.0, 8.0, 8.0],
+        })
+
+    def test_tied_rows_resolve_the_same_way_whatever_the_order(self) -> None:
+        first = _best_affinity_per_pair(self._tied())
+        for seed in (1, 2, 3):
+            shuffled = self._tied().sample(frac=1.0, random_state=seed)
+            later = _best_affinity_per_pair(shuffled)
+            assert later.iloc[0]["affinity_type"] == first.iloc[0]["affinity_type"]
+
+    def test_the_strongest_value_still_wins(self) -> None:
+        df = self._tied()
+        df.loc[1, "pchembl_value"] = 9.5
+        df.loc[1, "affinity_type"] = "EC50"
+        assert _best_affinity_per_pair(df).iloc[0]["pchembl_value"] == 9.5
