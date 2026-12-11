@@ -21,6 +21,7 @@ from repogen.data.drug_loader import (
     _finalize_schema,
     _join_mechanism_affinity,
     _match_dgidb_to_chembl,
+    _match_pdsp_to_chembl,
     _match_expression_source_to_chembl,
     _normalize_drug_name,
     _parse_pipe_list,
@@ -3318,3 +3319,113 @@ class TestPdspValueBounds:
         result = load_pdsp(pdsp_csv=csv_path)
         assert len(result) == 1
         assert pd.isna(result.iloc[0]["affinity_value"])
+
+
+class TestPdspToChemblIdentity:
+    """Which ChEMBL molecule a PDSP drug name means (record 052, branch 4).
+
+    A PDSP row names its drug and nothing else, so the match is by name. Three
+    things made the answer depend on the order the ChEMBL frame arrived in: the
+    frame was collapsed to one arbitrary row per molecule, the identifier and
+    the InChIKey were looked up in two separate dictionaries, and a name more
+    than one molecule carries went to whichever came first.
+    """
+
+    def _index(self, phases: dict[str, float],
+               parents: dict[str, str] | None = None) -> ChemblNameIndex:
+        return ChemblNameIndex(
+            tier_resolved={},
+            tier_candidates={},
+            parent_of_cid={},
+            parent_chembl_id_of_cid=parents or {},
+            chembl_to_atc={},
+            chembl_to_ind={},
+            max_phase_of_cid=phases,
+        )
+
+    def _pdsp(self, *names: str) -> pd.DataFrame:
+        return pd.DataFrame({
+            "drug_name": list(names),
+            "drug_chembl_id": [f"PDSP_{n}" for n in names],
+            "gene_symbol": ["HTR2A"] * len(names),
+        })
+
+    def test_a_molecule_gives_its_key_whichever_row_comes_first(self) -> None:
+        """The affinity query selects no InChIKey and the mechanism query
+        selects it, so a molecule reachable by both has rows of each kind."""
+        rows = [
+            {"drug_chembl_id": "CHEMBL1", "drug_name": "Aspirin",
+             "drug_inchikey": None},
+            {"drug_chembl_id": "CHEMBL1", "drug_name": "Aspirin",
+             "drug_inchikey": "KEYAAA"},
+        ]
+        for frame in (pd.DataFrame(rows), pd.DataFrame(list(reversed(rows)))):
+            out = _match_pdsp_to_chembl(self._pdsp("Aspirin"), frame)
+            assert list(out["drug_chembl_id"]) == ["CHEMBL1"]
+            assert list(out["drug_inchikey"]) == ["KEYAAA"]
+
+    def test_the_key_belongs_to_the_chosen_identifier(self) -> None:
+        """Two dictionaries keyed by name let a row take one molecule's
+        identifier with another molecule's key."""
+        frame = pd.DataFrame([
+            {"drug_chembl_id": "CHEMBL9", "drug_name": "Shared",
+             "drug_inchikey": None},
+            {"drug_chembl_id": "CHEMBL2", "drug_name": "Shared",
+             "drug_inchikey": "KEYBBB"},
+        ])
+        index = self._index({"CHEMBL9": 4.0})
+        out = _match_pdsp_to_chembl(self._pdsp("Shared"), frame, index)
+        assert list(out["drug_chembl_id"]) == ["CHEMBL9"]
+        # CHEMBL9 has no key of its own, so the row gets none: it must not
+        # inherit the key of the other molecule of that name.
+        assert out["drug_inchikey"].isna().all()
+
+    def test_the_higher_phase_molecule_wins_in_either_order(self) -> None:
+        rows = [
+            {"drug_chembl_id": "CHEMBL100", "drug_name": "Methysergide",
+             "drug_inchikey": None},
+            {"drug_chembl_id": "CHEMBL200", "drug_name": "Methysergide",
+             "drug_inchikey": None},
+        ]
+        index = self._index({"CHEMBL200": 4.0})
+        for frame in (pd.DataFrame(rows), pd.DataFrame(list(reversed(rows)))):
+            out = _match_pdsp_to_chembl(self._pdsp("Methysergide"), frame, index)
+            assert list(out["drug_chembl_id"]) == ["CHEMBL200"]
+
+    def test_a_tie_keeps_the_placeholder(self) -> None:
+        """Where ChEMBL gives no reason to prefer one molecule, the row says
+        so rather than guessing."""
+        frame = pd.DataFrame([
+            {"drug_chembl_id": "CHEMBL1", "drug_name": "Copper complex",
+             "drug_inchikey": None},
+            {"drug_chembl_id": "CHEMBL2", "drug_name": "Copper complex",
+             "drug_inchikey": None},
+        ])
+        index = self._index({"CHEMBL1": 4.0, "CHEMBL2": 4.0})
+        out = _match_pdsp_to_chembl(self._pdsp("Copper complex"), frame, index)
+        assert list(out["drug_chembl_id"]) == ["PDSP_Copper complex"]
+
+    def test_no_phase_anywhere_refuses_rather_than_guesses(self) -> None:
+        frame = pd.DataFrame([
+            {"drug_chembl_id": "CHEMBL1", "drug_name": "Isomer A",
+             "drug_inchikey": None},
+            {"drug_chembl_id": "CHEMBL2", "drug_name": "Isomer A",
+             "drug_inchikey": None},
+        ])
+        out = _match_pdsp_to_chembl(self._pdsp("Isomer A"), frame, self._index({}))
+        assert list(out["drug_chembl_id"]) == ["PDSP_Isomer A"]
+
+    def test_salts_of_one_compound_are_not_an_ambiguity(self) -> None:
+        """Several salts of one drug share its name and are not two drugs;
+        the loader folds them onto the parent immediately afterwards."""
+        frame = pd.DataFrame([
+            {"drug_chembl_id": "CHEMBL5", "drug_name": "Triazolam",
+             "drug_inchikey": "KEYCCC"},
+            {"drug_chembl_id": "CHEMBL6", "drug_name": "Triazolam",
+             "drug_inchikey": "KEYCCC"},
+        ])
+        index = self._index({}, parents={"CHEMBL5": "CHEMBL5",
+                                         "CHEMBL6": "CHEMBL5"})
+        out = _match_pdsp_to_chembl(self._pdsp("Triazolam"), frame, index)
+        assert list(out["drug_chembl_id"]) == ["CHEMBL5"]
+        assert list(out["drug_inchikey"]) == ["KEYCCC"]
