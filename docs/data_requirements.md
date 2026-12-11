@@ -165,6 +165,20 @@ Expected format:
 - CSV
 - include drug and target columns (loader auto-detects common names)
 
+Columns the loader reads beyond those two, each optional and each detected by
+name. An export missing one still loads, with the consequence given:
+
+| column in the shipped export | what it is used for | if it is absent |
+|---|---|---|
+| `Species` | keeps human rows, and excludes rows the file marks as doubtful with a question mark | every species is kept |
+| `Unigene` | the gene where the curated target dictionary is silent, which is most of the file | only the dictionary maps, leaving about two thirds of human rows unmapped |
+| `ki Note` | tells a measurement from a bound: `Ki >` reports no binding and makes no pair, `Ki <` keeps the pair without an exact value | every Ki is read as an exact measurement, so bounds enter as values |
+| `Hotligand` | tells a binding assay from a functional read-out, which is typed `functional` rather than `Ki` | every value is read as a binding constant |
+| `Number` | names the row a kept affinity came from | rows are named by position in the file |
+
+A Ki outside 0.01 to 100,000 nM is dropped, which is the range ChEMBL
+accepts; the file contains values far outside it.
+
 Validation:
 
 ```bash
