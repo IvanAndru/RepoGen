@@ -3265,3 +3265,56 @@ class TestPdspAssayTypes:
 
         tiers = _tier_of(pd.Series(["Ki", "Kd", "IC50", "EC50", "functional"]))
         assert list(tiers) == [0, 0, 1, 2, len(AFFINITY_TIERS)]
+
+
+class TestPdspValueBounds:
+    """A PDSP value faced no plausibility check, where a ChEMBL one does.
+
+    ChEMBL rejects an activity outside 0.01 to 100,000 nM and the loader
+    admits a ChEMBL value only if it carries no validity comment. The PDSP
+    file holds values that cannot be real, the worst 2e-70 nM, and the wider
+    target mapping is what admits them.
+    """
+
+    def _csv(self, tmp_path: Path, body: str, header: str =
+             "Drug Name,Target,ki Note,Ki (nM),Species\n") -> Path:
+        path = tmp_path / "pdsp.csv"
+        path.write_text(header + body)
+        return path
+
+    def test_an_impossible_value_is_dropped(self, tmp_path: Path) -> None:
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,=,2e-70,Human\n"
+            "DrugB,5-HT2A,=,4.0,Human\n"
+            "DrugC,5-HT2A,=,1e9,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["drug_name"]) == ["DrugB"]
+
+    def test_a_value_at_either_bound_is_kept(self, tmp_path: Path) -> None:
+        """The bounds are what ChEMBL accepts, so a value on them is a
+        measurement and not a rounding artefact."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,=,0.01,Human\n"
+            "DrugB,5-HT2A,=,100000,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert sorted(result["drug_name"]) == ["DrugA", "DrugB"]
+
+    def test_a_blank_value_is_an_absence_not_an_implausible_one(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = self._csv(tmp_path, "DrugA,5-HT2A,=,,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert pd.isna(result.iloc[0]["pchembl_value"])
+
+    def test_the_check_is_on_values_not_on_bounds(self, tmp_path: Path) -> None:
+        """A "Ki <" row carries no exact value, so there is no value to judge;
+        it keeps its pair as it did before, without one."""
+        csv_path = self._csv(tmp_path, "DrugA,5-HT2A,<,2e-70,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        assert pd.isna(result.iloc[0]["affinity_value"])
