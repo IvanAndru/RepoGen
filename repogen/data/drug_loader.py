@@ -1697,6 +1697,37 @@ def load_pdsp(
         return pd.DataFrame()
 
     ki_values = pd.to_numeric(df[ki_col], errors="coerce") if ki_col else pd.Series(np.nan, index=df.index)
+
+    # A PDSP value faced no plausibility check, where a ChEMBL one does: the
+    # loader admits a ChEMBL activity only if it carries no validity comment,
+    # and ChEMBL itself flags a Ki outside PDSP_KI_BOUNDS_NM. The file holds
+    # values that cannot be real - the worst is 2e-70 nM, a pChEMBL of 78.7 -
+    # and they would not be averaged away, because most of their pairs hold
+    # nothing else. The row is dropped, so both sources meet one standard,
+    # which is what the loader already does with an out-of-range ChEMBL value
+    # and what a bound ("Ki >") already does here. A blank Ki is an absence
+    # rather than an implausible value and is left alone.
+    low, high = PDSP_KI_BOUNDS_NM
+    implausible = (
+        (qualifier == "=") & ki_values.notna()
+        & ((ki_values < low) | (ki_values > high))
+    )
+    n_implausible = int(implausible.sum())
+    if n_implausible:
+        logger.info(
+            "PDSP values outside the bounds ChEMBL enforces (%g to %g nM): "
+            "%d rows dropped, over %d drug-gene pairs",
+            low, high, n_implausible,
+            int(df.loc[implausible]
+                .drop_duplicates(["_drug_name_clean", "gene_symbol"]).shape[0]),
+        )
+        df = df.loc[~implausible].copy()
+        qualifier = qualifier.loc[df.index]
+        ki_values = ki_values.loc[df.index]
+
+    if df.empty:
+        return pd.DataFrame()
+
     exact = (ki_values > 0) & (qualifier == "=")
     df["pchembl_value"] = np.where(exact, 9.0 - np.log10(ki_values), np.nan)
     df["affinity_value"] = np.where(exact, ki_values, np.nan)
@@ -1748,6 +1779,13 @@ def load_pdsp(
     logger.info("PDSP loading complete: %d records", len(result))
     return result
 
+
+#: The range a Ki must fall in to be read as a measurement, in nanomolar.
+#: ChEMBL rejects an activity outside it, and the loader admits a ChEMBL
+#: value only if it carries no validity comment; PDSP values were held to no
+#: such standard, so the file's impossible numbers - 2e-70 nM at the extreme,
+#: a pChEMBL of 78.7 - entered as measurements.
+PDSP_KI_BOUNDS_NM: tuple[float, float] = (0.01, 100_000.0)
 
 #: A radioligand column entry naming a functional read-out rather than a
 #: labelled ligand: a GTP-gamma-S binding assay, a cyclic AMP assay, or an
