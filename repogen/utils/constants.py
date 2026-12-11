@@ -1430,14 +1430,9 @@ PDSP_TARGET_MAP: dict[str, str] = {
     "H2": "HRH2",
     "H3": "HRH3",
     "H4": "HRH4",
-    # GABAergic
-    "GABAA": "GABRA1",
-    "BZP": "GABRA1",
-    "BZP Rat Brain": "GABRA1",
+    # GABAergic and glutamatergic assemblies are deliberately absent: see
+    # PDSP_ASSEMBLY_NAMES_REMOVED below.
     # Glutamatergic
-    "NMDA": "GRIN1",
-    "AMPA": "GRIA1",
-    "Kainate": "GRIK1",
     "mGluR1": "GRM1",
     "mGluR2": "GRM2",
     "mGluR3": "GRM3",
@@ -1466,6 +1461,98 @@ PDSP_TARGET_MAP: dict[str, str] = {
     # Imidazoline
     "I1": "NISCH",
     "I2": "NISCH",
+}
+
+#: PDSP target names that once mapped to one subunit of a receptor assembly
+#: and no longer map at all (record 052). A measurement on "NMDA" or on
+#: "GABA A Alpha1Beta3Gamma2" is made on the assembly, and attributing it to
+#: GRIN1 or GABRA1 is a claim the data does not make: ChEMBL's curated
+#: benzodiazepine site, for instance, names seven subunits and not GABRA1
+#: alone. Record 053 decided that an assembly measurement may fill a pair the
+#: table already holds and never create one, and it reads ChEMBL only, so
+#: nothing restores these (record 053's note of 2026-12-11). Kept as a named
+#: set so the removal is legible and so the folded lookup below cannot
+#: resurrect a spelling of one.
+PDSP_ASSEMBLY_NAMES_REMOVED: frozenset[str] = frozenset({
+    "GABAA", "BZP", "BZP Rat Brain", "NMDA", "AMPA", "Kainate",
+})
+
+#: Spellings, splice forms and variants of receptors the dictionary above
+#: already maps, each checked against the file's own radioligand and source
+#: columns and against ChEMBL's record of the same papers (record 052's
+#: amendment of 2026-12-11). A name qualifies only if it is a form of a
+#: mapped receptor or if ChEMBL puts its values on that one gene; the second
+#: never on its own, because applied automatically it would put "TNF-alpha"
+#: on MAPK14.
+PDSP_TARGET_SYNONYMS: dict[str, str] = {
+    # Dopamine receptor splice forms and VNTR variants
+    "D2L": "DRD2",
+    "D2S": "DRD2",
+    "hD2L": "DRD2",
+    "DOPAMINE D4.2": "DRD4",
+    "DOPAMINE D4.4": "DRD4",
+    "D4.4": "DRD4",
+    # Opioid receptors, spelled out
+    "Kappa Opiate Receptor": "OPRK1",
+    "Mu Opiate Receptor": "OPRM1",
+    "OPIATE ORL-1": "OPRL1",
+    # Serotonin receptor splice forms
+    "5-HT4a": "HTR4",
+    "5-HT4b": "HTR4",
+    "5-HT7b": "HTR7",
+    "5-HT7L": "HTR7",
+    "5-HT7S": "HTR7",
+    # Confirmed against ChEMBL's record of the same papers
+    "Cholecystokinin B": "CCKBR",
+    "Growth Hormone Secretagogue Receptor": "GHSR",
+}
+
+#: Corrections to the PDSP file's own gene column, which is otherwise
+#: trusted where the dictionary is silent (record 052, alternative 2). The
+#: column is right on 99.1 per cent of the rows that can be checked against
+#: ChEMBL's record of the same paper and value; these are the exceptions.
+#: "Cholecystokinin A" carries CCKBR, where ChEMBL puts CCKAR on 51 of 51
+#: checked rows, so trusting the column would merge two receptors.
+PDSP_GENE_COLUMN_OVERRIDES: dict[str, str] = {
+    "Cholecystokinin A": "CCKAR",
+}
+
+#: Target names whose gene column names one member of an assembly, so they
+#: map to nothing under the same convention as
+#: :data:`PDSP_ASSEMBLY_NAMES_REMOVED`. "CGRP1" is a receptor made of CALCRL
+#: and RAMP1 and the column gives RAMP1; "Glutamate-AMPA" and "adrenergic
+#: Beta" are family names the column resolves to one gene.
+PDSP_GENE_COLUMN_REFUSED: frozenset[str] = frozenset({
+    "CGRP1", "Glutamate-AMPA", "adrenergic Beta",
+})
+
+#: Retired or miscased symbols in the PDSP gene column that the shared gene
+#: converter cannot resolve, each read against the target name beside it.
+#: Listed rather than looked up through an alias table on purpose: an alias
+#: lookup puts "GCCR" on NR3C1 for rows named glucagon, matches "EDG1" to two
+#: genes, and lists "Grik2" as an alias of GRIK5.
+PDSP_RETIRED_SYMBOLS: dict[str, str] = {
+    "ACK1": "TNK2",
+    "EDG1": "S1PR1",
+    "EDG3": "S1PR3",
+    "EDG6": "S1PR4",
+    "EDG8": "S1PR5",
+    "GPR10": "PRLHR",
+    "GPR145": "MCHR2",
+    "GPR24": "MCHR1",
+    "Grik2": "GRIK2",
+    "Grik5": "GRIK5",
+    "IL8RA": "CXCR1",
+    "IL8RB": "CXCR2",
+    "KIAA0551": "TNIK",
+    "PCTK1": "CDK16",
+    "PPYR1": "NPY4R",
+    "STK17a": "STK17A",
+    "STK17b": "STK17B",
+    "STK18": "PLK4",
+    "STK6": "AURKA",
+    "TRAR1": "TAAR1",
+    "dUTPase": "DUT",
 }
 
 # ---------------------------------------------------------------------------

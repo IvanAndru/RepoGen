@@ -3013,3 +3013,178 @@ class TestBestAffinityPerPairDeterminism:
         df.loc[1, "pchembl_value"] = 9.5
         df.loc[1, "affinity_type"] = "EC50"
         assert _best_affinity_per_pair(df).iloc[0]["pchembl_value"] == 9.5
+
+
+class TestPdspTargetMapping:
+    """How a PDSP target name becomes a gene (record 052, branch 4).
+
+    The dictionary asserted mappings the lookup then missed on case or a
+    space, the file's own gene column was never read, and two of its values
+    are wrong. Each test below pins one of those.
+    """
+
+    def _csv(self, tmp_path: Path, body: str, header: str =
+             "Drug Name,Target,Unigene,ki Note,Ki (nM),Species\n") -> Path:
+        path = tmp_path / "pdsp.csv"
+        path.write_text(header + body)
+        return path
+
+    def test_two_spellings_of_one_receptor_map_alike(self, tmp_path: Path) -> None:
+        """The dictionary holds "Beta1"; the file writes "Beta 1" and "beta1"."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,Beta 1,,=,4.0,Human\n"
+            "DrugB,beta1,,=,5.0,Human\n"
+            "DrugC,Beta1,,=,6.0,Human\n"
+            "DrugD,alpha1A,,=,7.0,Human\n"
+            "DrugE,Sigma-1,,=,8.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == [
+            "ADRB1", "ADRB1", "ADRB1", "ADRA1A", "SIGMAR1"
+        ]
+
+    def test_an_assembly_name_maps_to_nothing_however_it_is_spelled(
+        self, tmp_path: Path
+    ) -> None:
+        """A measurement on an assembly is not a measurement on one subunit,
+        and no spelling of a removed name may fold onto one."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,GABA A,,=,4.0,Human\n"
+            "DrugB,GABA-A,,=,4.0,Human\n"
+            "DrugC,GABAA,,=,4.0,Human\n"
+            "DrugD,NMDA,,=,4.0,Human\n"
+            "DrugE,AMPA,,=,4.0,Human\n"
+            "DrugF,Kainate,,=,4.0,Human\n"
+            "DrugG,BZP,,=,4.0,Human\n"
+            "DrugH,5-HT2A,,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["HTR2A"]
+
+    def test_a_row_takes_the_gene_from_the_files_own_column(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = self._csv(tmp_path, "DrugA,Some Novel Target,CHRM3,=,4.0,Human\n")
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["CHRM3"]
+
+    def test_a_blank_row_takes_its_own_target_names_gene(
+        self, tmp_path: Path
+    ) -> None:
+        """No folded target name in the file carries two different symbols,
+        so a name's filled rows settle its blank ones."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,Novel Target,SLC6A2,=,4.0,Human\n"
+            "DrugB,novel  target,,=,5.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["SLC6A2", "SLC6A2"]
+
+    def test_the_fill_does_not_depend_on_the_order_of_the_file(
+        self, tmp_path: Path
+    ) -> None:
+        """Two symbols for one target name would be a defect in the file, but
+        the loader must still answer the same way whichever row comes first."""
+        rows = [
+            "DrugA,Novel Target,SLC6A4,=,4.0,Human\n",
+            "DrugB,Novel Target,SLC6A2,=,5.0,Human\n",
+            "DrugC,Novel Target,,=,6.0,Human\n",
+        ]
+        first = load_pdsp(pdsp_csv=self._csv(tmp_path, "".join(rows)))
+        second = load_pdsp(
+            pdsp_csv=self._csv(tmp_path, "".join(reversed(rows)))
+        )
+        filled_first = first.loc[first["drug_name"] == "DrugC", "gene_symbol"]
+        filled_second = second.loc[second["drug_name"] == "DrugC", "gene_symbol"]
+        assert list(filled_first) == list(filled_second) == ["SLC6A2"]
+
+    def test_a_wrong_gene_in_the_file_is_overridden(self, tmp_path: Path) -> None:
+        """The file puts the cholecystokinin A receptor on CCKBR, where
+        ChEMBL's record of the same papers puts CCKAR on 51 of 51 rows."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,Cholecystokinin A,CCKBR,=,4.0,Human\n"
+            "DrugB,Cholecystokinin B,,=,5.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["CCKAR", "CCKBR"]
+
+    def test_a_gene_column_naming_one_member_of_an_assembly_is_refused(
+        self, tmp_path: Path
+    ) -> None:
+        """CGRP1 is made of CALCRL and RAMP1 and the column gives RAMP1."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,CGRP1,RAMP1,=,4.0,Human\n"
+            "DrugB,Glutamate-AMPA,GRIA3,=,4.0,Human\n"
+            "DrugC,adrenergic Beta,ADRB2,=,4.0,Human\n"
+            "DrugD,5-HT2A,,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["HTR2A"]
+
+    def test_a_listed_retired_symbol_resolves_and_an_unlisted_one_does_not(
+        self, tmp_path: Path
+    ) -> None:
+        """Retired symbols are listed, not looked up through an alias table,
+        which would put GCCR on NR3C1 for rows named glucagon."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,Novel One,GPR24,=,4.0,Human\n"
+            "DrugB,Novel Two,GCCR,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["MCHR1", "GCCR"]
+
+    def test_a_synonym_of_a_mapped_receptor_is_adopted(self, tmp_path: Path) -> None:
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,D2L,,=,4.0,Human\n"
+            "DrugB,D2S,,=,4.0,Human\n"
+            "DrugC,DOPAMINE D4.4,,=,4.0,Human\n"
+            "DrugD,Kappa Opiate Receptor,,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["DRD2", "DRD2", "DRD4", "OPRK1"]
+
+    def test_the_file_s_own_doubt_about_species_excludes_a_row(
+        self, tmp_path: Path
+    ) -> None:
+        """"? HUMAN" is excluded, but "HUMAN M3" carries no doubt and stays:
+        strict equality would have dropped seven such rows."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,,=,4.0,HUMAN\n"
+            "DrugB,5-HT2A,,=,4.0,? HUMAN\n"
+            "DrugC,M3,,=,4.0,HUMAN M3\n"
+            "DrugD,5-HT2A,,=,4.0,RAT\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert sorted(result["drug_name"]) == ["DrugA", "DrugC"]
+
+    def test_no_row_reaches_the_table_without_an_ensembl_id(
+        self, tmp_path: Path
+    ) -> None:
+        """Record 052. The test is the annotation's own result: asking the
+        converter whether it knows a symbol passed symbols it then left
+        without an id, which let fifteen rows of the shipped file through."""
+        class _Converter:
+            def batch_annotate(self, df, id_column, id_type):
+                out = df.copy()
+                out["gene_ensembl_id"] = [
+                    "ENSG00000102468" if s == "HTR2A" else None
+                    for s in out[id_column]
+                ]
+                return out
+
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,,=,4.0,Human\n"
+            "DrugB,Novel Target,NOTAGENE,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path, gene_id_converter=_Converter())
+        assert list(result["gene_symbol"]) == ["HTR2A"]
+        assert result["gene_ensembl_id"].notna().all()
