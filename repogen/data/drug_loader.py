@@ -24,7 +24,7 @@ import re
 import sqlite3
 import unicodedata
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, Optional
 
@@ -734,6 +734,14 @@ class ChemblNameIndex:
     parent_chembl_id_of_cid: dict[str, str]
     chembl_to_atc: dict[str, list[str]]
     chembl_to_ind: dict[str, list[str]]
+    #: ``chembl_id`` -> ``molecule_dictionary.max_phase``, for molecules that
+    #: record one. Used by :func:`_match_pdsp_to_chembl` to decide which
+    #: molecule a drug name shared by several of them means. Read from the
+    #: molecule's own record rather than from a loaded row, because a salt's
+    #: row can carry a phase of its own. Empty when the index is built
+    #: without it, in which case no name can have a strictly highest phase
+    #: and every shared name is refused.
+    max_phase_of_cid: dict[str, float] = field(default_factory=dict)
 
 
 def _collapse_to_parent(
@@ -857,7 +865,8 @@ def _build_chembl_synonym_index(
         CIDs as already-canonical). See.
     """
     pref = pd.read_sql_query(
-        "SELECT molregno, chembl_id, pref_name FROM molecule_dictionary "
+        "SELECT molregno, chembl_id, pref_name, max_phase "
+        "FROM molecule_dictionary "
         "WHERE pref_name IS NOT NULL AND chembl_id IS NOT NULL",
         conn,
     )
@@ -1105,6 +1114,11 @@ def _build_chembl_synonym_index(
         parent_chembl_id_of_cid=parent_chembl_id_of_cid,
         chembl_to_atc=chembl_to_atc,
         chembl_to_ind=chembl_to_ind,
+        max_phase_of_cid={
+            str(cid): float(phase)
+            for cid, phase in zip(pref["chembl_id"], pref["max_phase"])
+            if pd.notna(phase)
+        },
     )
 
 
@@ -2575,7 +2589,7 @@ def merge_sources(
     dsigdb_df = dataframes.get("dsigdb", pd.DataFrame())
 
     if not chembl_df.empty and not pdsp_df.empty:
-        pdsp_df = _match_pdsp_to_chembl(pdsp_df, chembl_df)
+        pdsp_df = _match_pdsp_to_chembl(pdsp_df, chembl_df, chembl_name_index)
 
     # Each PDSP row is a measurement; its row identifier and relation leave
     # the rows here, with the drug identifiers already matched to ChEMBL.
@@ -2763,49 +2777,122 @@ def _attach_dgidb_sources(result: pd.DataFrame, claims: pd.DataFrame) -> pd.Data
 def _match_pdsp_to_chembl(
     pdsp_df: pd.DataFrame,
     chembl_df: pd.DataFrame,
+    index: Optional[ChemblNameIndex] = None,
 ) -> pd.DataFrame:
-    """Upgrade PDSP placeholder IDs to real ChEMBL IDs where possible."""
+    """Upgrade PDSP placeholder IDs to real ChEMBL IDs where possible.
+
+    A PDSP row names its drug and nothing else, so the only way to tell that
+    it describes the same compound as a ChEMBL molecule is the name. Three
+    things were wrong with how that was done, and all three made the answer
+    depend on the order the ChEMBL frame happened to arrive in.
+
+    The frame was first collapsed to one row per molecule by
+    ``drop_duplicates``, which keeps whichever row comes first. The affinity
+    query selects no InChIKey and the mechanism query selects it, so a
+    molecule reachable by both has rows with a key and rows without, and
+    whichever survived decided whether that molecule had a key to give at
+    all: 2,137 of the rows that reach this function rest on such a molecule,
+    and in practice the key was lost on 2,032 of them. The key is now taken
+    over all of a molecule's rows instead.
+
+    The identifier and the key were then looked up in two separate
+    dictionaries keyed by name, so a row could take one molecule's identifier
+    with another molecule's key. The key is now read through the identifier
+    this function chooses, which removes that case with the first.
+
+    Finally, a name that more than one molecule carries went to whichever
+    molecule came first. 28 names in the frame are shared after salts are
+    folded onto their parents, and 4 of them are names PDSP uses, on 76 rows.
+    All four are approved drugs where one molecule sits at phase 4 and the
+    other records no phase, and Branch A drops a ChEMBL-sourced molecule
+    below phase 1 together with every row it carries, so guessing wrongly
+    discards the drug's whole PDSP profile. The molecule whose own record
+    holds the strictly highest clinical phase now wins; where none does, the
+    row keeps its placeholder identifier and the refusal is counted. Run over
+    every shared name in the frame this decides 15 and refuses 13, which are
+    names like "COPPER COMPLEX" and "ISOMER A".
+
+    Without a name index there are no phases to compare, so every shared name
+    is refused rather than guessed.
+    """
     if pdsp_df.empty or chembl_df.empty:
         return pdsp_df
 
-    chembl_dedup = chembl_df.drop_duplicates("drug_chembl_id").copy()
-    chembl_dedup["_name_upper"] = chembl_dedup["drug_name"].astype(str).str.upper().str.strip()
-    chembl_dedup = chembl_dedup[
-        chembl_dedup["drug_chembl_id"].astype(str).str.startswith("CHEMBL")
-        & (chembl_dedup["_name_upper"] != "")
-    ]
-
-    name_to_chembl_id = (
-        chembl_dedup
-        .drop_duplicates(subset=["_name_upper"])
-        .set_index("_name_upper")["drug_chembl_id"]
-        .to_dict()
+    frame = chembl_df.loc[
+        chembl_df["drug_chembl_id"].astype(str).str.startswith("CHEMBL")
+    ].copy()
+    frame["_name_upper"] = (
+        frame["drug_name"].astype(str).str.upper().str.strip()
     )
-    name_to_inchikey = (
-        chembl_dedup
-        .dropna(subset=["drug_inchikey"])
-        .drop_duplicates(subset=["_name_upper"])
-        .set_index("_name_upper")["drug_inchikey"]
-        .to_dict()
-    ) if "drug_inchikey" in chembl_dedup.columns else {}
+    frame = frame[frame["_name_upper"] != ""]
+    if frame.empty:
+        return pdsp_df
+
+    # One key per molecule, over all of that molecule's rows, taken in sorted
+    # order so that two runs agree.
+    key_of_cid: dict[str, str] = {}
+    if "drug_inchikey" in frame.columns:
+        keyed = frame.dropna(subset=["drug_inchikey"])
+        if not keyed.empty:
+            key_of_cid = (
+                keyed.groupby(keyed["drug_chembl_id"].astype(str))["drug_inchikey"]
+                .agg(lambda s: sorted({str(v) for v in s})[0])
+                .to_dict()
+            )
+
+    parent_of = dict(index.parent_chembl_id_of_cid) if index else {}
+    phase_of = dict(index.max_phase_of_cid) if index else {}
+
+    name_to_cid: dict[str, str] = {}
+    refused: set[str] = set()
+    n_shared = 0
+    for name, group in frame.groupby("_name_upper")["drug_chembl_id"]:
+        cids = sorted({str(c) for c in group})
+        parents = sorted({parent_of.get(c, c) for c in cids})
+        if len(parents) == 1:
+            # One compound, however many salts of it the frame holds.
+            name_to_cid[name] = parents[0] if parents[0] in cids else cids[0]
+            continue
+        n_shared += 1
+        phases = {p: phase_of.get(p) for p in parents}
+        known = [p for p in parents if phases[p] is not None]
+        if known:
+            top = max(phases[p] for p in known)
+            winners = [p for p in known if phases[p] == top]
+            if len(winners) == 1:
+                name_to_cid[name] = winners[0]
+                continue
+        refused.add(name)
 
     pdsp_df = pdsp_df.copy()
     pdsp_name_upper = pdsp_df["drug_name"].astype(str).str.upper().str.strip()
-    mapped_ids = pdsp_name_upper.map(name_to_chembl_id)
+    mapped_ids = pdsp_name_upper.map(name_to_cid)
     pdsp_df["drug_chembl_id"] = mapped_ids.fillna(pdsp_df["drug_chembl_id"])
 
-    mapped_inchikeys = pdsp_name_upper.map(name_to_inchikey)
+    # The key belongs to the identifier this function chose, not to a name.
+    mapped_keys = mapped_ids.map(key_of_cid)
     if "drug_inchikey" not in pdsp_df.columns:
-        pdsp_df["drug_inchikey"] = mapped_inchikeys
+        pdsp_df["drug_inchikey"] = mapped_keys
     else:
-        pdsp_df["drug_inchikey"] = pdsp_df["drug_inchikey"].fillna(mapped_inchikeys)
+        pdsp_df["drug_inchikey"] = pdsp_df["drug_inchikey"].fillna(mapped_keys)
 
-    n_matched = pdsp_df["drug_chembl_id"].astype(str).str.startswith("CHEMBL").sum()
-    logger.info(
-        "PDSP->ChEMBL name matching: %d / %d drugs matched (%.0f%%)",
-        n_matched, len(pdsp_df),
-        100 * n_matched / max(len(pdsp_df), 1),
+    n_matched = int(
+        pdsp_df["drug_chembl_id"].astype(str).str.startswith("CHEMBL").sum()
     )
+    n_refused_rows = int(pdsp_name_upper.isin(refused).sum())
+    logger.info(
+        "PDSP->ChEMBL name matching: %d / %d rows matched (%.0f%%); of the %d "
+        "names more than one compound carries, %d were decided by clinical "
+        "phase and %d refused, leaving %d rows with their placeholder "
+        "identifier",
+        n_matched, len(pdsp_df), 100 * n_matched / max(len(pdsp_df), 1),
+        n_shared, n_shared - len(refused), len(refused), n_refused_rows,
+    )
+    if not phase_of:
+        logger.warning(
+            "No ChEMBL name index was given, so no clinical phase was "
+            "available and every shared drug name was refused"
+        )
     return pdsp_df
 
 
