@@ -40,7 +40,11 @@ from repogen.data.gene_id_converter import GeneIDConverter
 from repogen.data.schemas import validate_dataframe
 from repogen.utils.constants import (
     INTERACTION_TYPE_STANDARDISATION,
+    PDSP_GENE_COLUMN_OVERRIDES,
+    PDSP_GENE_COLUMN_REFUSED,
+    PDSP_RETIRED_SYMBOLS,
     PDSP_TARGET_MAP,
+    PDSP_TARGET_SYNONYMS,
 )
 from repogen.utils.io import check_file_exists
 from repogen.utils.logging import setup_logging
@@ -1633,18 +1637,26 @@ def load_pdsp(
 
     if species_col and species_col in df.columns:
         before = len(df)
-        df = df[
-            df[species_col].str.lower().str.contains("human", na=False)
-        ].copy()
-        logger.info("PDSP species filter (human): %d -> %d", before, len(df))
+        species = df[species_col].fillna("").astype(str)
+        human = species.str.lower().str.contains("human", na=False)
+        # "? HUMAN" is a species the file itself is unsure of, and record 052
+        # excludes it rather than guess. The test is for the question mark and
+        # not for equality with "HUMAN", so rows like "HUMAN M3", which carry
+        # no doubt about the species, are kept.
+        unsure = species.str.contains("?", regex=False)
+        df = df[human & ~unsure].copy()
+        logger.info(
+            "PDSP species filter (human, less the file's own '? HUMAN'): "
+            "%d -> %d rows, %d set aside as unsure",
+            before, len(df), int((human & unsure).sum()),
+        )
 
-    df["gene_symbol"] = df[target_col].map(PDSP_TARGET_MAP)
+    df["gene_symbol"] = _pdsp_gene_symbols(
+        df, target_col, col_map.get("gene"), gene_id_converter
+    )
     before = len(df)
     df = df[df["gene_symbol"].notna()].copy()
-    logger.info(
-        "PDSP target mapping: %d -> %d (%.0f%% mapped)",
-        before, len(df), 100 * len(df) / max(before, 1),
-    )
+    logger.info("PDSP rows carrying a gene: %d -> %d", before, len(df))
 
     if df.empty:
         return pd.DataFrame()
@@ -1714,9 +1726,126 @@ def load_pdsp(
         result = gene_id_converter.batch_annotate(
             result, id_column="gene_symbol", id_type="symbol"
         )
+        # Record 052: a symbol the shared converter cannot resolve is dropped
+        # and counted, so no PDSP row reaches the table without an Ensembl id.
+        # The test is the annotation's own result rather than a check run
+        # beforehand: asking the converter whether it knows a symbol passes
+        # symbols that `batch_annotate` then leaves without an id, which let
+        # fifteen rows through when this was first written.
+        if "gene_ensembl_id" in result.columns:
+            missing = result["gene_ensembl_id"].isna()
+            n_missing = int(missing.sum())
+            if n_missing:
+                logger.info(
+                    "PDSP rows whose gene symbol the converter cannot resolve "
+                    "to an Ensembl id: %d rows over %d symbols, dropped",
+                    n_missing, int(result.loc[missing, "gene_symbol"].nunique()),
+                )
+                result = result.loc[~missing].copy()
 
     logger.info("PDSP loading complete: %d records", len(result))
     return result
+
+
+def _pdsp_fold(name: object) -> str:
+    """One spelling for a PDSP target name, for the curated lookup.
+
+    The file writes ``alpha1A`` where the dictionary holds ``Alpha1A``, and
+    ``Beta 1``, ``beta1``, ``Sigma-1`` and ``GABA A`` for names it spells
+    otherwise elsewhere, so an exact lookup missed rows whose mapping the
+    dictionary already asserted: 515 of them over 17 names, on the population
+    branch 4 loads. Folding case, whitespace, hyphens and underscores adds no
+    curation decision, because no two keys of the dictionary fold together
+    onto different genes, and the folded mapping agrees with the file's own
+    gene column on every one of the 7,536 rows carrying both (record 052's
+    amendment of 2026-12-11).
+
+    A spelling of a removed assembly name maps to nothing for the same reason
+    any spelling does: the dictionary no longer holds such a key, so there is
+    nothing for ``GABA A`` to fold onto.
+    """
+    return re.sub(r"[\s\-_]+", "", str(name).strip().upper())
+
+
+def _pdsp_target_lookup() -> dict[str, str]:
+    """The folded target-name table: the curated dictionary and its synonyms."""
+    table: dict[str, str] = {}
+    for source in (PDSP_TARGET_MAP, PDSP_TARGET_SYNONYMS):
+        for name, gene in source.items():
+            table[_pdsp_fold(name)] = gene
+    return table
+
+
+def _pdsp_gene_symbols(
+    df: pd.DataFrame,
+    target_col: str,
+    gene_col: Optional[str],
+    gene_id_converter: Optional[GeneIDConverter],
+) -> pd.Series:
+    """A gene symbol for each PDSP row, or NA where the target is not one gene.
+
+    Three sources, in this order (record 052, alternative 2, and its
+    amendment of 2026-12-11):
+
+    1. the curated dictionary and its listed synonyms, through
+       :func:`_pdsp_fold`;
+    2. the file's own gene column, which agrees with the dictionary on every
+       row carrying both and with ChEMBL's record of the same paper and value
+       on 99.1 per cent of the rest, once two wrong names are corrected;
+    3. that column's value carried across a target name's own blank rows,
+       since no folded target name in the file carries two different symbols.
+
+    A name that denotes an assembly or a family maps to nothing, whether it
+    would reach us through the dictionary (which no longer holds such a key)
+    or through the gene column (:data:`PDSP_GENE_COLUMN_REFUSED`). A symbol
+    the shared converter cannot resolve is dropped and counted, so no PDSP row
+    enters the table without an Ensembl id.
+    """
+    names = df[target_col].fillna("").astype(str)
+    stripped = names.str.strip()
+    folded = names.map(_pdsp_fold)
+    gene = folded.map(_pdsp_target_lookup())
+    n_dict = int(gene.notna().sum())
+    n_column = n_same_name = 0
+
+    if gene_col and gene_col in df.columns:
+        raw = df[gene_col].fillna("").astype(str).str.strip()
+        own = raw.where(raw != "")
+        own = own.map(
+            lambda v: PDSP_RETIRED_SYMBOLS.get(v, v) if isinstance(v, str) else v
+        )
+        own = own.where(~stripped.isin(PDSP_GENE_COLUMN_REFUSED))
+        own = stripped.map(PDSP_GENE_COLUMN_OVERRIDES).fillna(own)
+
+        gene = gene.fillna(own)
+        n_column = int(gene.notna().sum()) - n_dict
+
+        # A target name's own rows settle its blank ones. The symbol is taken
+        # in sorted order rather than from whichever row comes first, so the
+        # result cannot depend on the order in which the file is read.
+        by_name = (
+            pd.DataFrame({"_folded": folded, "_gene": own})
+            .dropna(subset=["_gene"])
+            .groupby("_folded")["_gene"]
+            .agg(lambda s: sorted(set(s))[0])
+        )
+        gene = gene.fillna(folded.map(by_name))
+        n_same_name = int(gene.notna().sum()) - n_dict - n_column
+    else:
+        logger.warning(
+            "PDSP export has no gene-symbol column; the curated dictionary is "
+            "the only mapping, which leaves most of the file unmapped"
+        )
+
+    logger.info(
+        "PDSP target mapping: %d of %d rows carry a gene (%.1f%%) - %d from "
+        "the dictionary, %d from the file's gene column, %d from another row "
+        "of the same target name",
+        int(gene.notna().sum()), len(df),
+        100 * float(gene.notna().mean()) if len(df) else 0.0,
+        n_dict, n_column, n_same_name,
+    )
+    return gene
 
 
 def _pdsp_row_ids(df: pd.DataFrame, number_col: Optional[str]) -> pd.Series:
@@ -1784,6 +1913,11 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
     # it "Number"; an export without it falls back to the row's position.
     number_candidates = ["number", "no", "no.", "id", "row", "row_id",
                          "record", "record_id"]
+    # The file's own gene-symbol column. The shipped export calls it
+    # "Unigene" and fills it on two thirds of human rows; record 052 reads it
+    # where the curated dictionary is silent.
+    gene_candidates = ["unigene", "gene", "gene symbol", "gene_symbol",
+                       "hgnc", "hgnc symbol", "symbol"]
 
     drug_col = _first_match(cols_lower, drug_candidates)
     target_col = _first_match(cols_lower, target_candidates)
@@ -1798,6 +1932,7 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
         "species": _first_match(cols_lower, species_candidates),
         "qualifier": _first_match(cols_lower, qualifier_candidates),
         "number": _first_match(cols_lower, number_candidates),
+        "gene": _first_match(cols_lower, gene_candidates),
     }
 
 

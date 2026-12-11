@@ -13,7 +13,12 @@ from repogen.utils.constants import (
     BRAIN_TISSUES,
     GWAS_COLUMN_ALIASES,
     INTERACTION_TYPE_STANDARDISATION,
+    PDSP_ASSEMBLY_NAMES_REMOVED,
+    PDSP_GENE_COLUMN_OVERRIDES,
+    PDSP_GENE_COLUMN_REFUSED,
+    PDSP_RETIRED_SYMBOLS,
     PDSP_TARGET_MAP,
+    PDSP_TARGET_SYNONYMS,
 )
 from repogen.utils.io import (
     check_file_exists,
@@ -150,7 +155,22 @@ class TestConstants:
         assert PDSP_TARGET_MAP["5-HT2A"] == "HTR2A"
         assert PDSP_TARGET_MAP["D2"] == "DRD2"
         assert PDSP_TARGET_MAP["SERT"] == "SLC6A4"
-        assert len(PDSP_TARGET_MAP) >= 60
+        # The dictionary and its listed synonyms together name at least sixty
+        # targets. The dictionary alone is smaller than it was: the names that
+        # stood for a receptor assembly were removed, because a measurement on
+        # an assembly is not a measurement on one of its subunits.
+        assert len(PDSP_TARGET_MAP) + len(PDSP_TARGET_SYNONYMS) >= 60
+        assert PDSP_TARGET_SYNONYMS["D2L"] == "DRD2"
+
+    def test_no_pdsp_target_name_stands_for_an_assembly(self) -> None:
+        """A name that denotes a complex or a family must map to nothing, in
+        the dictionary and in the synonyms alike."""
+        for name in PDSP_ASSEMBLY_NAMES_REMOVED:
+            assert name not in PDSP_TARGET_MAP
+            assert name not in PDSP_TARGET_SYNONYMS
+        assert PDSP_RETIRED_SYMBOLS["GPR24"] == "MCHR1"
+        assert PDSP_GENE_COLUMN_OVERRIDES["Cholecystokinin A"] == "CCKAR"
+        assert "CGRP1" in PDSP_GENE_COLUMN_REFUSED
 
     def test_interaction_type_standardisation(self) -> None:
         assert INTERACTION_TYPE_STANDARDISATION["INHIBITOR"] == "inhibitor"
