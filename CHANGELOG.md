@@ -8,6 +8,71 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ### Fixed
 
+- A PDSP target name is now read through one lookup that folds case,
+  whitespace and hyphens, and the file's own gene column is read where the
+  curated dictionary is silent. The dictionary was consulted by exact string,
+  so names it already held were missed on a capital letter or a space:
+  `alpha1A` against `Alpha1A`, `Beta 1` and `beta1` against `Beta1`, `5-HT5a`
+  against `5-HT5A`. Folding recovers those without any new curation, since no
+  two of the dictionary's keys fold together onto different genes and the
+  folded mapping agrees with the file's own gene column on every row carrying
+  both.
+
+  The gene column itself agrees with ChEMBL's record of the same paper and
+  value on 99.1 per cent of the rows that can be checked, once two entries are
+  corrected: it put the cholecystokinin A receptor on `CCKBR`, where ChEMBL
+  puts `CCKAR`, and `CGRP1` on `RAMP1`, where the receptor is built from
+  `CALCRL` and `RAMP1` and so names no single gene. Those corrections, three
+  further names that resolve a family to one of its members, twenty-one
+  retired or miscased symbols, and sixteen spellings and splice forms of
+  receptors already mapped are all listed in the code rather than guessed at.
+
+  Six names that stood for a receptor assembly no longer map at all: `GABAA`,
+  `BZP`, `BZP Rat Brain`, `NMDA`, `AMPA` and `Kainate`. A measurement on an
+  assembly is not a measurement on one of its subunits, and ChEMBL's own
+  curated benzodiazepine site names seven subunits rather than `GABRA1`
+  alone. Rows whose species the file itself marks as doubtful are excluded,
+  and a symbol the gene converter cannot resolve is dropped, so no PDSP row
+  reaches the table without an Ensembl identifier.
+
+  Together these take PDSP from 11,516 mapped rows on 37 genes and 9,449
+  drug-gene pairs to 30,480 rows on 250 genes and 23,189 pairs. PDSP target
+  signatures therefore become far more distinct, so fewer PDSP-only drugs
+  collapse into a shared signature, more drug gene sets are tested, and
+  **every Branch A q-value moves** because the false-discovery correction runs
+  over a larger pool. Branch B's matchable universe grows and Branch C can
+  gain binders on genes it previously had none for.
+
+- A PDSP row that is not a binding assay no longer reports a `Ki`. The loader
+  wrote `Ki` on every row as a constant because the file has no type column.
+  It has no column of that name, but its radioligand column says when a row
+  is a functional read-out: it reads `Functional`, or names a read-out such
+  as a GTP-gamma-S or cyclic AMP assay, or on a monoamine transporter names
+  the amine being transported. Of 203 such rows checked against ChEMBL's
+  record of the same paper and value, 181 are an IC50. The row keeps its pair
+  and its value and takes the type `functional`, which the per-pair affinity
+  rule ranks below every binding type, so a pair holding a binding
+  measurement still reports that one.
+
+- A PDSP value is now held to the bounds ChEMBL enforces, 0.01 to 100,000 nM.
+  A ChEMBL activity reaches the table only if it carries no validity comment,
+  while a PDSP value faced no check at all, so values that cannot be real
+  entered as measurements: the worst was 2 x 10^-70 nM, a pChEMBL of 78.7.
+  Twenty-two such rows are dropped, which costs fifteen drug-gene pairs that
+  rested on them alone.
+
+- Which ChEMBL molecule a PDSP drug name means no longer depends on the order
+  the data arrived in. A molecule's InChIKey is taken over all of its rows
+  rather than from whichever row survived a de-duplication, which had lost
+  the key on 2,032 rows; the key is read through the identifier chosen for
+  that name, so a row can no longer carry one molecule's identifier with
+  another's key; and a name that more than one compound carries now goes to
+  the compound whose ChEMBL record holds the strictly highest clinical phase,
+  or keeps a placeholder identifier where none does, with the refusals
+  counted. Four of the affected names are approved drugs whose whole
+  screening profile Branch A would otherwise have discarded, because it drops
+  a ChEMBL-sourced molecule below phase 1 together with every row it carries.
+
 - The affinity a drug-gene pair reports is now chosen from every measurement
   of that pair, in a step of its own, instead of being whatever the row that
   survived de-duplication happened to carry. De-duplication ranks rows by
