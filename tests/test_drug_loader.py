@@ -3188,3 +3188,80 @@ class TestPdspTargetMapping:
         result = load_pdsp(pdsp_csv=csv_path, gene_id_converter=_Converter())
         assert list(result["gene_symbol"]) == ["HTR2A"]
         assert result["gene_ensembl_id"].notna().all()
+
+
+class TestPdspAssayTypes:
+    """A PDSP row is not always a binding measurement (record 051, branch 4).
+
+    The loader wrote Ki on every row as a constant. The file's radioligand
+    column says when a row is a functional read-out, and of 203 such rows
+    checked against ChEMBL's record of the same paper and value, 181 are an
+    IC50 -- which the per-pair rule would otherwise have ranked top.
+    """
+
+    def _csv(self, tmp_path: Path, body: str, header: str =
+             "Drug Name,Target,Unigene,Hotligand,ki Note,Ki (nM),Species\n") -> Path:
+        path = tmp_path / "pdsp.csv"
+        path.write_text(header + body)
+        return path
+
+    def test_a_functional_row_keeps_its_value_and_is_not_a_ki(
+        self, tmp_path: Path
+    ) -> None:
+        csv_path = self._csv(
+            tmp_path, "DrugA,5-HT2A,,Functional,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert len(result) == 1
+        row = result.iloc[0]
+        assert row["affinity_type"] == "functional"
+        assert row["affinity_value"] == 4.0
+        assert row["pchembl_value"] == pytest.approx(9.0 - np.log10(4.0))
+
+    def test_a_read_out_label_is_functional(self, tmp_path: Path) -> None:
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,,35S-GTPGammaS,=,4.0,Human\n"
+            "DrugB,5-HT2A,,3H-cAMP,=,4.0,Human\n"
+            "DrugC,5-HT2A,,Uptake,=,4.0,Human\n"
+            "DrugD,5-HT2A,,3H-KETANSERIN,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["affinity_type"]) == [
+            "functional", "functional", "functional", "Ki"
+        ]
+
+    def test_a_transported_amine_is_a_read_out_only_on_a_transporter(
+        self, tmp_path: Path
+    ) -> None:
+        """"3H-Norepinephrine" on the noradrenaline transporter is an uptake
+        assay; the same label on a receptor is a labelled ligand."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,NET,,3H-Norepinephrine,=,4.0,Human\n"
+            "DrugB,Alpha2A,,3H-Norepinephrine,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["gene_symbol"]) == ["SLC6A2", "ADRA2A"]
+        assert list(result["affinity_type"]) == ["functional", "Ki"]
+
+    def test_a_row_declaring_nothing_stays_a_binding_constant(
+        self, tmp_path: Path
+    ) -> None:
+        """Of 4,557 such rows checked, 4,430 are a Ki or a Kd, so they keep
+        the type they have always had."""
+        csv_path = self._csv(
+            tmp_path,
+            "DrugA,5-HT2A,,UNDEFINED,=,4.0,Human\n"
+            "DrugB,5-HT2A,,,=,4.0,Human\n"
+        )
+        result = load_pdsp(pdsp_csv=csv_path)
+        assert list(result["affinity_type"]) == ["Ki", "Ki"]
+
+    def test_a_binding_measurement_outranks_a_functional_one(self) -> None:
+        """The per-pair rule sorts a type it does not know below EC50, so a
+        pair holding both keeps the binding value."""
+        from repogen.data.drug_affinity import AFFINITY_TIERS, _tier_of
+
+        tiers = _tier_of(pd.Series(["Ki", "Kd", "IC50", "EC50", "functional"]))
+        assert list(tiers) == [0, 0, 1, 2, len(AFFINITY_TIERS)]
