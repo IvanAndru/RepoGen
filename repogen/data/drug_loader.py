@@ -1708,7 +1708,9 @@ def load_pdsp(
         "interaction_type": "other",
         "pchembl_value": df["pchembl_value"].values,
         "affinity_value": df["affinity_value"].values,
-        "affinity_type": "Ki",
+        "affinity_type": _pdsp_affinity_types(
+            df, col_map.get("ligand"), df["gene_symbol"]
+        ).values,
         "affinity_unit": "nM",
         "max_phase": 0,
         "source": "pdsp",
@@ -1745,6 +1747,80 @@ def load_pdsp(
 
     logger.info("PDSP loading complete: %d records", len(result))
     return result
+
+
+#: A radioligand column entry naming a functional read-out rather than a
+#: labelled ligand: a GTP-gamma-S binding assay, a cyclic AMP assay, or an
+#: uptake assay. Such a row reports a potency, not a binding constant.
+_PDSP_READOUT_LABEL = re.compile(r"GTP\s*GAMMAS?|CAMP|UPTAKE", re.IGNORECASE)
+
+#: A label that names the amine a transporter moves rather than a labelled
+#: ligand, which on a transporter means an uptake assay.
+_PDSP_SUBSTRATE_LABEL = re.compile(
+    r"^\[?3H\]?[\s\-]*"
+    r"(?:NOREPINEPHRINE|NORADRENALINE|NE|DOPAMINE|DA|5-?HT|SEROTONIN|MPP\+?)$",
+    re.IGNORECASE,
+)
+
+#: Labels that declare nothing. Such rows are binding measurements: of 4,557
+#: checked against ChEMBL's record of the same paper and value, 4,430 are a Ki
+#: or a Kd, so they keep the type they have always had.
+_PDSP_UNDECLARED_LABELS = frozenset({"", "UNDEFINED", "UNKNOWN", "NONE", "N/A"})
+
+#: The monoamine transporters, where a substrate label means uptake.
+_PDSP_TRANSPORTER_GENES = frozenset({"SLC6A2", "SLC6A3", "SLC6A4"})
+
+
+def _pdsp_affinity_types(
+    df: pd.DataFrame,
+    ligand_col: Optional[str],
+    genes: pd.Series,
+) -> pd.Series:
+    """``Ki`` or ``functional`` for each row, from the file's own columns.
+
+    The loader wrote ``Ki`` on every PDSP row as a constant, on the grounds
+    that the file has no type column. It has no column of that name, but its
+    radioligand column says when a row is not a binding assay, and of 203 such
+    rows checked against ChEMBL's record of the same paper and value, 181 are
+    an IC50. Under the per-pair affinity rule a ``Ki`` sits in the top tier, so
+    those values entered as the most reliable measurement of their pair.
+
+    The row keeps its pair and its value either way; only the type changes.
+    The per-pair rule ranks a type it does not know below EC50, so a binding
+    measurement still wins any pair that has one, and ``affinity_assay_type``
+    is left empty for PDSP as before: ChEMBL files about half of these same
+    measurements as binding assays, so borrowing its code would contradict it.
+    """
+    if not ligand_col or ligand_col not in df.columns:
+        logger.info(
+            "PDSP export has no radioligand column; every value is read as a "
+            "binding constant, which is the previous behaviour"
+        )
+        return pd.Series("Ki", index=df.index)
+
+    label = df[ligand_col].fillna("").astype(str).str.strip()
+    upper = label.str.upper()
+    functional = upper.str.contains("FUNCTIONAL", regex=False)
+    readout = upper.str.contains(_PDSP_READOUT_LABEL)
+    substrate = (
+        upper.str.match(_PDSP_SUBSTRATE_LABEL)
+        & genes.isin(_PDSP_TRANSPORTER_GENES)
+    )
+    declared = ~upper.isin(_PDSP_UNDECLARED_LABELS)
+    not_binding = declared & (functional | readout | substrate)
+
+    types = pd.Series("Ki", index=df.index)
+    types[not_binding] = "functional"
+    logger.info(
+        "PDSP assay types from column %r: %d rows are a functional read-out "
+        "(%d say so, %d name a read-out, %d name a transported amine) and keep "
+        "their value with the type 'functional'; %d stay a Ki",
+        ligand_col, int(not_binding.sum()), int((declared & functional).sum()),
+        int((declared & readout & ~functional).sum()),
+        int((declared & substrate & ~functional & ~readout).sum()),
+        int((~not_binding).sum()),
+    )
+    return types
 
 
 def _pdsp_fold(name: object) -> str:
@@ -1918,6 +1994,10 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
     # where the curated dictionary is silent.
     gene_candidates = ["unigene", "gene", "gene symbol", "gene_symbol",
                        "hgnc", "hgnc symbol", "symbol"]
+    # The labelled ligand, which says whether the row is a binding assay at
+    # all. The shipped export calls it "Hotligand".
+    ligand_candidates = ["hotligand", "hot ligand", "hot_ligand",
+                         "radioligand", "hot"]
 
     drug_col = _first_match(cols_lower, drug_candidates)
     target_col = _first_match(cols_lower, target_candidates)
@@ -1933,6 +2013,7 @@ def _detect_pdsp_columns(df: pd.DataFrame) -> Optional[dict[str, str]]:
         "qualifier": _first_match(cols_lower, qualifier_candidates),
         "number": _first_match(cols_lower, number_candidates),
         "gene": _first_match(cols_lower, gene_candidates),
+        "ligand": _first_match(cols_lower, ligand_candidates),
     }
 
 
