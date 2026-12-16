@@ -427,6 +427,26 @@ Use this order on HPC:
 5. Place files under the same relative `resources/...` paths in the HPC repo.
 6. Rerun `setup-resources` to generate derived outputs.
 
+### Memory
+
+The full three-branch workflow on a GWAS the size of PGC3 SCZ wave 3 peaks at
+about 48 GiB of resident memory, measured with `--cores 8` and snakemake's own
+budget at `--resources mem_mb=46000`. Ask the scheduler for at least 56 GB.
+48 GB is not enough: the same workflow has been observed to exceed it.
+
+The figure is the whole job's peak with several rules running at once, not any
+one rule's, and which rules contribute how much has not been measured; the
+workflow records a benchmark for only two of its rules, and neither is near the
+peak. Treat the number as a requirement, not as a description of where the
+memory goes.
+
+The snakemake budget and the scheduler's allocation do different jobs and
+should be set separately. `mem_mb` caps how much declared rule memory may run
+at once, so lowering it serializes the heavier rules instead of letting a
+32 GB and a 16 GB rule overlap, which lowers the peak at the cost of wall
+time. The scheduler allocation needs headroom above whatever peak that budget
+permits.
+
 Transfer examples from your local machine to HPC:
 
 ```bash
