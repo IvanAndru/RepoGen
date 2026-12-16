@@ -128,7 +128,11 @@ class DrugTargetRecordRow(BaseModel):
     atc_codes: Optional[list[str]] = None
     indication_mesh: Optional[list[str]] = None
     molecule_type: Optional[str] = None
+    #: True only for a ChEMBL withdrawal. A black-box warning is the
+    #: other kind of ChEMBL drug warning and has its own field: a drug
+    #: carrying one stays on the market (record 054).
     is_withdrawn: Optional[bool] = None
+    has_boxed_warning: Optional[bool] = None
     source: str
     confidence: str
     source_pmids: Optional[list[str]] = None
