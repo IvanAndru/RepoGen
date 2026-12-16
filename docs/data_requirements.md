@@ -345,6 +345,34 @@ Current note:
 - this is kept as a manual resource in `resources.yaml`
 - use when you explicitly configure GTEx as an MR source
 
+### 5.9 `chembl_sqlite`: the tables the drug loader reads
+
+ChEMBL is installed by the automatic setup in section 4, not by hand, so this
+is not an install step. It is here because a trimmed or partial export loads
+without complaint and silently costs specific fields, and the log line that
+says so is easy to miss.
+
+Besides the pharmacology tables the drug and affinity queries need
+(`activities`, `assays`, `target_dictionary`, `target_components`,
+`component_sequences`, `drug_mechanism`), the loader describes each drug from
+the molecule ChEMBL describes it on. Those reads are independent, and a
+missing table costs its own field and nothing else:
+
+| table | what it is used for | if it is absent |
+|---|---|---|
+| `molecule_dictionary` | the molecule type and the clinical phase, read from the parent so a drug's rows agree | neither is written, and every row keeps the phase its own query gave it |
+| `molecule_hierarchy` | which molecule describes a drug, so a salt is described as its parent, and which family a warning belongs to | every molecule is its own parent: salts describe themselves, and a warning on a salt does not reach the parent |
+| `compound_structures` | the InChIKey and the SMILES, read from the parent | neither is written, so Branch B matches LINCS compounds by PubChem identifier and name only |
+| `drug_warning` | tells a withdrawal from a black-box warning, over the parent's family | both flags stay false for every drug |
+
+Two of these are worth knowing about even when the table is present.
+`drug_warning` holds two kinds of row, 1,136 black-box warnings and 540
+withdrawals in ChEMBL 35, and only the withdrawals set `is_withdrawn`; a
+boxed warning marks a drug that stays on the market and sets
+`has_boxed_warning` instead. And the clinical phase is read from the parent's
+own record, so a missing phase is written as 0, ChEMBL's 0.5 (early phase 1)
+as 0, and its -1 (clinical, phase unknown) is passed through unchanged.
+
 ## 6) Regenerate derived resources and re-check status
 
 If a derived file was generated before a code fix, delete it first so it is rebuilt cleanly:

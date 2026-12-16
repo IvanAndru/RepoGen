@@ -8,6 +8,46 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ### Fixed
 
+- Every row of a drug now describes the drug the same way. Only the ChEMBL
+  mechanism query read a structure, an InChIKey, a molecule type or a safety
+  warning, so affinity-only rows carried none of them, and each row took its
+  description from the molecule that row came from rather than from the drug,
+  leaving whichever row survived de-duplication to decide what the pair
+  reported. A new per-drug annotation reads each drug's description from the
+  molecule ChEMBL describes it on, the parent where there is one, and writes
+  it on every row of that drug whatever the row's source. On the shipped SCZ
+  configuration this takes the drugs with an InChIKey from 2,122 to 598,622
+  of 631,991, and the same for structures.
+
+  The annotation runs after de-duplication, like the PubChem identifier and
+  mechanism annotations before it, so it cannot change which row survives.
+  Adding the fields to the affinity query instead would have changed how many
+  fields an affinity-only row fills, and with it the surviving row, the
+  pair's interaction type, its clinical phase and its affinity. Drugs ChEMBL
+  has no record for are left exactly as they were.
+
+- A black-box warning is no longer reported as a withdrawal. ChEMBL records
+  two kinds of drug warning, and the loader read both as `is_withdrawn`,
+  although a boxed warning marks a drug that may cause a serious condition
+  and stays on the market, and it is the commoner of the two: 1,136 rows
+  against 540 in ChEMBL 35. `is_withdrawn` now means a withdrawal, the new
+  `has_boxed_warning` column means a boxed warning, and both are read over
+  the parent's family, so a warning recorded against a salt reaches the
+  parent. On the shipped SCZ configuration 200 drugs lose a withdrawal flag
+  they should never have had, and 574 are reported as carrying a boxed
+  warning for the first time.
+
+- A drug's clinical phase is read from its parent's own ChEMBL record
+  instead of from whichever row survived de-duplication, so a drug's rows no
+  longer disagree about it. The existing cast of that value is unchanged: a
+  missing phase is 0, ChEMBL's 0.5 is 0, and its -1, clinical with the phase
+  unknown, passes through.
+
+- The curated mechanism pairs written beside the drug table carried no
+  structure at all, so a pair whose only evidence is a curated mechanism had
+  no InChIKey reported for it. They are now described the same way as the
+  table's own rows.
+
 - A PDSP target name is now read through one lookup that folds case,
   whitespace and hyphens, and the file's own gene column is read where the
   curated dictionary is silent. The dictionary was consulted by exact string,
