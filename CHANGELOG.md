@@ -197,6 +197,18 @@ All notable changes to RepoGen are recorded here. The format follows
   which stopped resolving. The copy in use is identified by its pinned
   checksum instead.
 
+- `docs/data_requirements.md` now states the workflow's memory requirement,
+  which nothing recorded before. The full three-branch run on a GWAS the size
+  of PGC3 SCZ wave 3 peaks at about 48 GiB and needs an allocation of at least
+  56 GB. The peak measured roughly 6 GiB higher after the per-drug description
+  added in this release than before it, on two runs given the same snakemake
+  memory budget, which is enough that a 48 GB allocation that used to be
+  sufficient no longer is. The figure is the whole job's peak with several
+  rules running at once; which rules account for it is not measured. The note
+  also separates snakemake's `mem_mb` budget, which decides how many heavy
+  rules run at once, from the scheduler allocation that has to cover the
+  resulting peak.
+
 ## [2.1.0] - 2026-11-20
 
 Branch C's drug layer judges each drug match by its evidence and by the
