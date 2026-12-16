@@ -687,6 +687,32 @@ _TIERS = (_TIER_PREF, _TIER_SYN, _TIER_WHO)
 
 
 @dataclass(frozen=True)
+class DrugIdentity:
+    """What ChEMBL says a drug *is*, read from its parent molecule.
+
+    One of these per ``chembl_id``, so every row of a drug carries the same
+    description whatever source the row came from. The structure and the
+    molecule type are the parent's, because a salt and its parent are the
+    same drug; the two warning flags are the parent family's, so a warning
+    recorded against a salt marks the parent too.
+
+    ``is_withdrawn`` is true only for a withdrawal. ChEMBL records two kinds
+    of safety warning and a boxed warning is the commoner of them (1,136 rows
+    against 540 in ChEMBL 35); a drug carrying one stays on the market, so
+    reporting it as withdrawn misstates it.
+    """
+
+    inchikey: Optional[str] = None
+    smiles: Optional[str] = None
+    molecule_type: Optional[str] = None
+    #: The parent's own ``molecule_dictionary.max_phase``, before the
+    #: loader's cast. ``None`` when ChEMBL records none.
+    max_phase: Optional[float] = None
+    is_withdrawn: bool = False
+    has_boxed_warning: bool = False
+
+
+@dataclass(frozen=True)
 class ChemblNameIndex:
     """Tiered ChEMBL name index for cross-source drug-ID resolution.
 
@@ -742,6 +768,12 @@ class ChemblNameIndex:
     #: without it, in which case no name can have a strictly highest phase
     #: and every shared name is refused.
     max_phase_of_cid: dict[str, float] = field(default_factory=dict)
+    #: ``chembl_id`` -> :class:`DrugIdentity`, read from the parent molecule
+    #: so a drug describes itself the same way on every row whatever source
+    #: the row came from (record 054). Empty when the index is built without
+    #: it, in which case :func:`annotate_drug_identity` is a no-op and the
+    #: table keeps whatever the queries put on each row.
+    identity_of_cid: dict[str, DrugIdentity] = field(default_factory=dict)
 
 
 def _collapse_to_parent(
@@ -817,6 +849,138 @@ def _query_in_chunks(
     if not chunks:
         return pd.DataFrame()
     return pd.concat(chunks, ignore_index=True)
+
+
+def _build_drug_identity(
+    conn: sqlite3.Connection,
+    parent_molregno_of_cid: dict[str, int],
+) -> dict[str, DrugIdentity]:
+    """Read each drug's structure, type, phase and warnings from its parent.
+
+    ``parent_molregno_of_cid`` maps every ``chembl_id`` that can reach the
+    table to the molregno whose record describes it, which is the parent
+    molecule's where there is a hierarchy edge and the molecule's own where
+    there is not.
+
+    Three reads, all keyed on that molregno: ``molecule_dictionary`` for the
+    molecule type and the phase, ``compound_structures`` for the InChIKey and
+    the SMILES, and ``drug_warning`` through ``molecule_hierarchy`` so a
+    warning recorded against any member of the family reaches the parent.
+    Each is chunked, because the molregno set runs to six figures on ChEMBL
+    35 and SQLite caps the variables in one statement.
+
+    A drug ChEMBL has nothing to say about is left out of the returned
+    mapping rather than given an empty :class:`DrugIdentity`, so a caller can
+    tell "no record" from "a record that says nothing".
+    """
+    if not parent_molregno_of_cid:
+        return {}
+
+    molregnos = sorted(set(parent_molregno_of_cid.values()))
+    have = {
+        str(row[0])
+        for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+
+    def _read(tables: tuple[str, ...], query: str, what: str) -> pd.DataFrame:
+        """Run a chunked read, or log and skip when a table is not there.
+
+        A trimmed ChEMBL export, and every minimal fixture, can be missing
+        the structure or warning tables. Each field this reads is
+        independent, so a missing table costs that field and nothing else.
+        """
+        missing = [t for t in tables if t not in have]
+        if missing:
+            logger.info(
+                "ChEMBL export has no %s table, so %s is not read; "
+                "rows keep whatever their own query gave them",
+                " or ".join(missing), what,
+            )
+            return pd.DataFrame()
+        return _query_in_chunks(conn, query, molregnos)
+
+    info = _read(
+        ("molecule_dictionary",),
+        "SELECT molregno, molecule_type, max_phase FROM molecule_dictionary "
+        "WHERE molregno IN ({placeholders})",
+        "the molecule type and the clinical phase",
+    )
+    struct = _read(
+        ("compound_structures",),
+        "SELECT molregno, standard_inchi_key, canonical_smiles "
+        "FROM compound_structures WHERE molregno IN ({placeholders})",
+        "the structure and the InChIKey",
+    )
+    # The warning's own molregno may be a salt's; the family it belongs to is
+    # its parent's. Molecules with no hierarchy row are their own parent, and
+    # the COALESCE keeps them.
+    warn = _read(
+        ("drug_warning", "molecule_hierarchy"),
+        "SELECT COALESCE(mh.parent_molregno, dw.molregno) AS molregno, "
+        "       dw.warning_type "
+        "FROM drug_warning dw "
+        "LEFT JOIN molecule_hierarchy mh ON mh.molregno = dw.molregno "
+        "WHERE COALESCE(mh.parent_molregno, dw.molregno) IN ({placeholders})",
+        "the withdrawal and boxed-warning flags",
+    )
+
+    types: dict[int, Optional[str]] = {}
+    phases: dict[int, Optional[float]] = {}
+    if not info.empty:
+        for m, mt, ph in zip(info["molregno"], info["molecule_type"],
+                             info["max_phase"]):
+            if pd.isna(m):
+                continue
+            types[int(m)] = None if mt is None or pd.isna(mt) else str(mt)
+            phases[int(m)] = None if pd.isna(ph) else float(ph)
+
+    keys: dict[int, Optional[str]] = {}
+    smiles: dict[int, Optional[str]] = {}
+    if not struct.empty:
+        for m, k, s in zip(struct["molregno"], struct["standard_inchi_key"],
+                           struct["canonical_smiles"]):
+            if pd.isna(m):
+                continue
+            keys[int(m)] = None if k is None or pd.isna(k) else str(k)
+            smiles[int(m)] = None if s is None or pd.isna(s) else str(s)
+
+    withdrawn: set[int] = set()
+    boxed: set[int] = set()
+    if not warn.empty:
+        for m, wt in zip(warn["molregno"], warn["warning_type"]):
+            if pd.isna(m) or wt is None or pd.isna(wt):
+                continue
+            if str(wt) == "Withdrawn":
+                withdrawn.add(int(m))
+            elif str(wt) == "Black Box Warning":
+                boxed.add(int(m))
+
+    known = set(types) | set(keys) | withdrawn | boxed
+    identity: dict[str, DrugIdentity] = {}
+    for cid, molregno in parent_molregno_of_cid.items():
+        if molregno not in known:
+            continue
+        identity[cid] = DrugIdentity(
+            inchikey=keys.get(molregno),
+            smiles=smiles.get(molregno),
+            molecule_type=types.get(molregno),
+            max_phase=phases.get(molregno),
+            is_withdrawn=molregno in withdrawn,
+            has_boxed_warning=molregno in boxed,
+        )
+
+    logger.info(
+        "ChEMBL drug identity: %d/%d drugs described, %d with an InChIKey, "
+        "%d with a structure, %d withdrawn, %d with a boxed warning",
+        len(identity), len(parent_molregno_of_cid),
+        sum(1 for d in identity.values() if d.inchikey),
+        sum(1 for d in identity.values() if d.smiles),
+        sum(1 for d in identity.values() if d.is_withdrawn),
+        sum(1 for d in identity.values() if d.has_boxed_warning),
+    )
+    return identity
 
 
 def _build_chembl_synonym_index(
@@ -1099,6 +1263,15 @@ def _build_chembl_synonym_index(
         len(chembl_to_atc),
     )
 
+    # What each drug is, from the molecule that describes it (record 054).
+    # parent_of_cid already covers the candidate names and every CID the
+    # caller passed as extra_cids, which together are the drugs that can
+    # carry a ChEMBL identifier in the finished table.
+    identity_of_cid = _build_drug_identity(
+        conn,
+        {cid: m for cid, m in parent_of_cid.items() if m is not None},
+    )
+
     return ChemblNameIndex(
         tier_resolved={
             _TIER_PREF: res_pref,
@@ -1119,6 +1292,7 @@ def _build_chembl_synonym_index(
             for cid, phase in zip(pref["chembl_id"], pref["max_phase"])
             if pd.notna(phase)
         },
+        identity_of_cid=identity_of_cid,
     )
 
 
@@ -1514,7 +1688,14 @@ def _postprocess_chembl(
         atc_source, n_with_atc, n_drugs, n_with_ind, n_drugs,
     )
 
-    df["is_withdrawn"] = df.get("withdrawal_reason", pd.Series(dtype=str)).notna()
+    # `withdrawal_reason` holds `drug_warning.warning_type`, which is either
+    # "Withdrawn" or "Black Box Warning". Reading any of them as withdrawal
+    # misstates the commoner one: a boxed warning marks a drug that stays on
+    # the market (record 054). The two are separated here and on every row
+    # again in `annotate_drug_identity`, which reads the parent's family.
+    warning = df.get("withdrawal_reason", pd.Series(dtype=str))
+    df["is_withdrawn"] = warning.eq("Withdrawn").fillna(False)
+    df["has_boxed_warning"] = warning.eq("Black Box Warning").fillna(False)
 
     df["source"] = "chembl"
 
@@ -2518,6 +2699,118 @@ def _canonicalize_to_parent_chembl_id(
     return out
 
 
+#: The columns :func:`annotate_drug_identity` writes.
+_IDENTITY_COLUMNS = (
+    "drug_inchikey",
+    "drug_smiles",
+    "molecule_type",
+    "max_phase",
+    "is_withdrawn",
+    "has_boxed_warning",
+)
+
+
+def annotate_drug_identity(
+    df: pd.DataFrame,
+    chembl_name_index: Optional[ChemblNameIndex],
+) -> pd.DataFrame:
+    """Describe every row of a drug the way ChEMBL describes the drug.
+
+    Before this step only the mechanism query read a structure, a molecule
+    type or a warning, so affinity-only rows - almost all of the table -
+    carried none of them, and a drug could describe itself one way on one row
+    and another way on the next. This writes all six fields on every row whose
+    ``drug_chembl_id`` ChEMBL has a record for, from the molecule that
+    describes the drug.
+
+    The values are overwritten rather than filled. Filling would work for the
+    structure, where the old value already came from the same parent molecule,
+    but not for ``is_withdrawn``: de-duplication keeps a survivor's ``False``
+    because ``False`` is a value and not a gap, so the mislabelled column can
+    only be corrected by writing over it.
+
+    Two things this deliberately does not do. It does not touch a row whose
+    drug has no ChEMBL record, including every row still carrying a
+    ``PDSP_`` or ``DGIDB_`` placeholder identifier, because nothing is known
+    about those drugs to write. And it runs after de-duplication, so it cannot
+    change which row survives; that is the whole reason the fields are not
+    simply added to the affinity query (record 054, alternative 2).
+
+    ``max_phase`` is read from the parent's own record, which is what removes
+    the disagreement between a drug's rows, and it keeps the loader's existing
+    cast: a missing phase becomes 0, ChEMBL's 0.5 becomes 0, and ChEMBL's -1,
+    meaning clinical with the phase unknown, passes through. What that cast
+    *means* is not settled here (record 054).
+    """
+    if df.empty or "drug_chembl_id" not in df.columns:
+        return df
+    identity = (
+        chembl_name_index.identity_of_cid if chembl_name_index is not None else {}
+    )
+    if not identity:
+        logger.info(
+            "Drug identity annotation skipped: no ChEMBL identity index, so "
+            "each row keeps the description its own query gave it"
+        )
+        return df
+
+    df = df.copy()
+    for col in _IDENTITY_COLUMNS:
+        if col not in df.columns:
+            df[col] = pd.NA
+
+    cids = df["drug_chembl_id"].astype(object).astype(str)
+    known = cids.map(lambda c: c in identity)
+    if not known.any():
+        return df
+
+    def _field(name: str):
+        return cids.map(
+            lambda c: getattr(identity[c], name) if c in identity else None
+        )
+
+    before_keys = int(df.loc[known, "drug_inchikey"].notna().sum())
+
+    def _written(col: str, attr: str) -> pd.Series:
+        """The column after the annotation: the new value where the drug is
+        known, the old one everywhere else.
+
+        Built whole rather than assigned in place, because a described drug
+        can have nothing recorded for a field and writing ``None`` into an
+        ``int64`` or ``bool`` column raises rather than widening it.
+        """
+        current = pd.Series(df[col].to_numpy(), index=df.index, dtype="object")
+        return current.where(~known, _field(attr))
+
+    df["drug_inchikey"] = _written("drug_inchikey", "inchikey")
+    df["drug_smiles"] = _written("drug_smiles", "smiles")
+    df["molecule_type"] = _written("molecule_type", "molecule_type")
+    df["is_withdrawn"] = (
+        _written("is_withdrawn", "is_withdrawn").fillna(False).astype(bool)
+    )
+    df["has_boxed_warning"] = (
+        _written("has_boxed_warning", "has_boxed_warning")
+        .fillna(False).astype(bool)
+    )
+    # The parent's phase, through the cast the loader has always used.
+    df["max_phase"] = (
+        pd.to_numeric(_written("max_phase", "max_phase"), errors="coerce")
+        .fillna(0).astype(int)
+    )
+
+    n_rows = int(known.sum())
+    n_drugs = df.loc[known, "drug_chembl_id"].nunique()
+    logger.info(
+        "Drug identity annotation: %d rows over %d drugs described from their "
+        "parent molecule (%d of those rows had an InChIKey before, %d have one "
+        "now); %d rows withdrawn, %d with a boxed warning",
+        n_rows, n_drugs, before_keys,
+        int(df.loc[known, "drug_inchikey"].notna().sum()),
+        int(df["is_withdrawn"].sum()), int(df["has_boxed_warning"].sum()),
+    )
+    return df
+
+
 def merge_sources(
     dataframes: dict[str, pd.DataFrame],
     gene_id_converter: Optional[GeneIDConverter] = None,
@@ -2666,6 +2959,13 @@ def merge_sources(
         )
 
     combined = _deduplicate_records(combined)
+
+    # What each drug is, written on every one of its rows from the molecule
+    # ChEMBL describes it on, so an affinity-only row is not left blank and
+    # a drug does not describe itself two ways (record 054). After
+    # de-duplication, like the affinity reduction below and
+    # _enrich_pubchem_cid above, so it cannot change which row survives.
+    combined = annotate_drug_identity(combined, chembl_name_index)
 
     # The affinity of each pair, chosen from every measurement of that pair
     # rather than from the row that happened to survive, and the record it
@@ -3334,6 +3634,7 @@ def _finalize_schema(df: pd.DataFrame) -> pd.DataFrame:
         "indication_mesh": object,
         "molecule_type": str,
         "is_withdrawn": bool,
+        "has_boxed_warning": bool,
         "source": str,
         "confidence": str,
         "source_pmids": object,
@@ -3578,6 +3879,28 @@ if __name__ == "__main__":
 
     if args.routes_output is not None:
         routes_df = mechanism_rows_missing_from(result_df, mechanism_pairs)
+        # These rows carried no structure at all, so Branch C reported no
+        # InChIKey for a pair whose only evidence is a curated mechanism
+        # (record 054). The index is rebuilt here rather than returned by
+        # load_drug_targets, for the reason that function already gives for
+        # building it internally: changing its return type reaches the CLI,
+        # the tests and every Snakemake rule, and a second read-only scan of
+        # ChEMBL costs seconds against a loader run of minutes.
+        if not routes_df.empty:
+            try:
+                routes_index = load_chembl_synonym_index(
+                    args.chembl_sqlite,
+                    extra_cids=set(
+                        routes_df["drug_chembl_id"].dropna().astype(str)
+                    ),
+                )
+                routes_df = annotate_drug_identity(routes_df, routes_index)
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "Could not describe the curated mechanism pairs from "
+                    "ChEMBL (%s); the routes file keeps the columns it had",
+                    exc,
+                )
         routes_path = Path(args.routes_output)
         routes_path.parent.mkdir(parents=True, exist_ok=True)
         routes_df.attrs["provenance"] = {

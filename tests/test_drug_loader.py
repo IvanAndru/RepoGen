@@ -12,6 +12,7 @@ import numpy as np
 
 from repogen.data.drug_loader import (
     ChemblNameIndex,
+    DrugIdentity,
     _best_affinity_per_pair,
     _build_chembl_synonym_index,
     _collapse_to_parent,
@@ -1795,7 +1796,10 @@ class TestFinalizeSchemaStrict:
             "affinity_assay_type", "affinity_relation", "affinity_n",
             "affinity_spread", "affinity_route", "affinity_missing_reason",
             "max_phase", "atc_codes",
-            "indication_mesh", "molecule_type", "is_withdrawn", "source",
+            "indication_mesh", "molecule_type", "is_withdrawn",
+            # A ChEMBL drug warning is a withdrawal or a boxed warning, and
+            # the two mean different things (record 054).
+            "has_boxed_warning", "source",
             "confidence", "source_pmids",
         }
         assert set(out.columns) == expected
@@ -3429,3 +3433,284 @@ class TestPdspToChemblIdentity:
         out = _match_pdsp_to_chembl(self._pdsp("Triazolam"), frame, index)
         assert list(out["drug_chembl_id"]) == ["CHEMBL5"]
         assert list(out["drug_inchikey"]) == ["KEYCCC"]
+
+
+def _identity_db(tmp_path: Path) -> Path:
+    """A ChEMBL-like database with structures, phases and both warning kinds.
+
+    Molecules:
+
+    * 10 ``CHEMBL10`` parent of itself, phase 4, Small molecule, withdrawn.
+    * 20 ``CHEMBL20`` a salt whose parent is 10. Its own phase is 2 and it
+      carries no warning, so reading the parent must give it phase 4, the
+      parent's key, and the withdrawal.
+    * 30 ``CHEMBL30`` parent of itself, phase 1, with a boxed warning and
+      nothing else, so a boxed warning can be told from a withdrawal.
+    * 45 ``CHEMBL45`` parent of itself, phase 3, carrying no warning of its
+      own, with 40 ``CHEMBL40`` a salt of it that carries the withdrawal, so
+      the warning has to travel from the salt to the parent.
+    * 50 ``CHEMBL50`` parent of itself, no phase recorded at all.
+    * 60 ``CHEMBL60`` parent of itself, phase -1, ChEMBL's "clinical, phase
+      unknown".
+    """
+    db_path = tmp_path / "identity_chembl.db"
+    conn = sqlite3.connect(str(db_path))
+    c = conn.cursor()
+    c.executescript("""
+        CREATE TABLE molecule_dictionary (
+            molregno INTEGER PRIMARY KEY, chembl_id TEXT, pref_name TEXT,
+            max_phase REAL, molecule_type TEXT
+        );
+        CREATE TABLE molecule_hierarchy (
+            molregno INTEGER PRIMARY KEY, parent_molregno INTEGER
+        );
+        CREATE TABLE compound_structures (
+            molregno INTEGER PRIMARY KEY, standard_inchi_key TEXT,
+            canonical_smiles TEXT
+        );
+        CREATE TABLE drug_warning (
+            warning_id INTEGER PRIMARY KEY, molregno INTEGER, warning_type TEXT
+        );
+        CREATE TABLE molecule_synonyms (
+            molregno INTEGER, synonyms TEXT
+        );
+        CREATE TABLE molecule_atc_classification (molregno INTEGER, level5 TEXT);
+        CREATE TABLE atc_classification (level5 TEXT, who_name TEXT);
+        CREATE TABLE drug_indication (molregno INTEGER, mesh_heading TEXT);
+    """)
+    c.executemany(
+        "INSERT INTO molecule_dictionary VALUES (?,?,?,?,?)",
+        [
+            (10, "CHEMBL10", "parent_withdrawn", 4.0, "Small molecule"),
+            (20, "CHEMBL20", "salt_of_withdrawn", 2.0, "Small molecule"),
+            (30, "CHEMBL30", "parent_boxed", 1.0, "Small molecule"),
+            (45, "CHEMBL45", "parent_clean", 3.0, "Small molecule"),
+            (40, "CHEMBL40", "salt_withdrawn", None, "Small molecule"),
+            (50, "CHEMBL50", "no_phase", None, "Protein"),
+            (60, "CHEMBL60", "phase_unknown", -1.0, "Small molecule"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO molecule_hierarchy VALUES (?,?)",
+        [(10, 10), (20, 10), (30, 30), (45, 45), (40, 45), (50, 50),
+         (60, 60)],
+    )
+    c.executemany(
+        "INSERT INTO compound_structures VALUES (?,?,?)",
+        [
+            (10, "PARENTKEY10", "CCO"),
+            (20, "SALTKEY20", "CCO.Cl"),
+            (30, "PARENTKEY30", "CCN"),
+            (45, "PARENTKEY45", "CCCN"),
+            (50, "PARENTKEY50", "CCC"),
+            (60, "PARENTKEY60", "CCCC"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO drug_warning VALUES (?,?,?)",
+        [
+            (1, 10, "Withdrawn"),
+            (2, 30, "Black Box Warning"),
+            (3, 40, "Withdrawn"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+class TestDrugIdentityFromChembl:
+    """What :func:`_build_drug_identity` reads, and from which molecule."""
+
+    def _identity(self, tmp_path: Path) -> dict:
+        from repogen.data.drug_loader import _build_drug_identity
+        db = _identity_db(tmp_path)
+        conn = sqlite3.connect(str(db))
+        try:
+            return _build_drug_identity(
+                conn,
+                {"CHEMBL10": 10, "CHEMBL20": 10, "CHEMBL30": 30,
+                 "CHEMBL45": 45, "CHEMBL40": 45, "CHEMBL50": 50,
+                 "CHEMBL60": 60},
+            )
+        finally:
+            conn.close()
+
+    def test_a_salt_carries_its_parents_structure(self, tmp_path: Path) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL10"].inchikey == "PARENTKEY10"
+        # Not SALTKEY20: the salt and the parent are the same drug.
+        assert ident["CHEMBL20"].inchikey == "PARENTKEY10"
+        assert ident["CHEMBL20"].smiles == "CCO"
+
+    def test_a_salt_carries_its_parents_phase(self, tmp_path: Path) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL10"].max_phase == 4.0
+        assert ident["CHEMBL20"].max_phase == 4.0
+
+    def test_a_boxed_warning_is_not_a_withdrawal(self, tmp_path: Path) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL30"].has_boxed_warning is True
+        assert ident["CHEMBL30"].is_withdrawn is False
+
+    def test_a_withdrawal_on_a_salt_marks_the_parent(self, tmp_path: Path) -> None:
+        ident = self._identity(tmp_path)
+        # The only withdrawal row for this family is against molecule 40, a
+        # salt of 45, and 45 carries no warning of its own.
+        assert ident["CHEMBL45"].is_withdrawn is True
+        assert ident["CHEMBL40"].is_withdrawn is True
+
+    def test_a_withdrawal_is_not_a_boxed_warning(self, tmp_path: Path) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL10"].is_withdrawn is True
+        assert ident["CHEMBL10"].has_boxed_warning is False
+
+    def test_a_molecule_with_no_phase_recorded_reports_none(
+        self, tmp_path: Path
+    ) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL50"].max_phase is None
+        assert ident["CHEMBL50"].molecule_type == "Protein"
+
+    def test_clinical_with_the_phase_unknown_is_kept_as_minus_one(
+        self, tmp_path: Path
+    ) -> None:
+        ident = self._identity(tmp_path)
+        assert ident["CHEMBL60"].max_phase == -1.0
+
+    def test_a_missing_warning_table_costs_only_the_flags(
+        self, tmp_path: Path
+    ) -> None:
+        from repogen.data.drug_loader import _build_drug_identity
+        db = _identity_db(tmp_path)
+        conn = sqlite3.connect(str(db))
+        conn.execute("DROP TABLE drug_warning")
+        conn.commit()
+        try:
+            ident = _build_drug_identity(conn, {"CHEMBL10": 10})
+        finally:
+            conn.close()
+        assert ident["CHEMBL10"].inchikey == "PARENTKEY10"
+        assert ident["CHEMBL10"].max_phase == 4.0
+        assert ident["CHEMBL10"].is_withdrawn is False
+
+    def test_a_drug_chembl_says_nothing_about_is_absent(
+        self, tmp_path: Path
+    ) -> None:
+        from repogen.data.drug_loader import _build_drug_identity
+        db = _identity_db(tmp_path)
+        conn = sqlite3.connect(str(db))
+        try:
+            ident = _build_drug_identity(conn, {"CHEMBL999": 999})
+        finally:
+            conn.close()
+        assert "CHEMBL999" not in ident
+
+
+class TestAnnotateDrugIdentity:
+    """The annotation itself: what it writes, over what, and on which rows."""
+
+    @staticmethod
+    def _index(identity: dict) -> ChemblNameIndex:
+        return ChemblNameIndex(
+            tier_resolved={"pref": {}, "syn": {}, "who": {}},
+            tier_candidates={"pref": {}, "syn": {}, "who": {}},
+            parent_of_cid={},
+            parent_chembl_id_of_cid={},
+            chembl_to_atc={},
+            chembl_to_ind={},
+            identity_of_cid=identity,
+        )
+
+    @staticmethod
+    def _frame(**over) -> pd.DataFrame:
+        base = {
+            "drug_chembl_id": ["CHEMBL10", "CHEMBL10", "PDSP_X"],
+            "gene_symbol": ["G1", "G2", "G3"],
+            "source": ["chembl", "pdsp", "pdsp"],
+            "drug_inchikey": [None, None, None],
+            "max_phase": [0, 0, 0],
+            "is_withdrawn": [False, False, False],
+        }
+        base.update(over)
+        return pd.DataFrame(base)
+
+    def test_an_affinity_only_row_gets_the_structure(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(
+            inchikey="KEY10", smiles="CCO", molecule_type="Small molecule",
+            max_phase=4.0,
+        )}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        # Both rows of the drug, whichever source they came from.
+        assert list(out["drug_inchikey"])[:2] == ["KEY10", "KEY10"]
+        assert list(out["drug_smiles"])[:2] == ["CCO", "CCO"]
+
+    def test_a_row_of_an_unknown_drug_is_untouched(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(inchikey="KEY10", max_phase=4.0)}
+        frame = self._frame(drug_inchikey=[None, None, "KEEPME"])
+        out = annotate_drug_identity(frame, self._index(ident))
+        assert out.loc[2, "drug_inchikey"] == "KEEPME"
+        assert out.loc[2, "max_phase"] == 0
+
+    def test_a_pdsp_row_of_a_chembl_drug_carries_that_drugs_phase(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(max_phase=4.0)}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        assert list(out["max_phase"]) == [4, 4, 0]
+
+    def test_a_survivors_false_withdrawal_is_overwritten(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(is_withdrawn=True)}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        # Filling empty cells could not do this: False is a value, not a gap.
+        assert list(out["is_withdrawn"]) == [True, True, False]
+
+    def test_a_boxed_warning_does_not_set_withdrawn(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(has_boxed_warning=True)}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        assert list(out["has_boxed_warning"]) == [True, True, False]
+        assert not any(out["is_withdrawn"])
+
+    def test_a_missing_phase_takes_the_loaders_cast(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(max_phase=None)}
+        out = annotate_drug_identity(self._frame(max_phase=[4, 4, 4]),
+                                     self._index(ident))
+        # The parent's record is authoritative, and it records no phase.
+        assert list(out["max_phase"]) == [0, 0, 4]
+
+    def test_clinical_with_the_phase_unknown_passes_through_as_minus_one(
+        self,
+    ) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(max_phase=-1.0)}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        assert list(out["max_phase"])[:2] == [-1, -1]
+
+    def test_early_phase_one_is_cast_to_zero(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(max_phase=0.5)}
+        out = annotate_drug_identity(self._frame(), self._index(ident))
+        assert list(out["max_phase"])[:2] == [0, 0]
+
+    def test_it_adds_and_removes_no_row_and_keeps_their_order(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        ident = {"CHEMBL10": DrugIdentity(inchikey="KEY10", max_phase=4.0)}
+        frame = self._frame()
+        out = annotate_drug_identity(frame, self._index(ident))
+        assert len(out) == len(frame)
+        assert list(out["drug_chembl_id"]) == list(frame["drug_chembl_id"])
+        assert list(out["gene_symbol"]) == list(frame["gene_symbol"])
+        assert list(out["source"]) == list(frame["source"])
+
+    def test_without_an_index_every_row_keeps_what_it_had(self) -> None:
+        from repogen.data.drug_loader import annotate_drug_identity
+        frame = self._frame(drug_inchikey=["A", "B", "C"], max_phase=[1, 2, 3])
+        out = annotate_drug_identity(frame, None)
+        assert list(out["drug_inchikey"]) == ["A", "B", "C"]
+        assert list(out["max_phase"]) == [1, 2, 3]
+        out2 = annotate_drug_identity(frame, self._index({}))
+        assert list(out2["drug_inchikey"]) == ["A", "B", "C"]
