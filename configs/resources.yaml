@@ -194,6 +194,28 @@ resources:
     local_path: "resources/drugs/src1src22.txt.gz"
     description: "UniChem ChEMBL->PubChem CID mapping - populates drug_pubchem_cid for LINCS PubChem matching"
 
+  b3db_classification:
+    branches: [shared]
+    # Pinned to a commit, not to a branch: the repository has had two versions
+    # of its data files, and a branch name is whatever it points at on the day.
+    # This commit carries the bytes the checksum below describes. The
+    # regression file the project also publishes is not fetched because it is
+    # redundant: its 1,058 rows are exactly the rows of this file that carry a
+    # logBB, so this file alone holds the labels, the numeric values, the
+    # group, the threshold, the PubChem CID and the InChI.
+    url: "https://raw.githubusercontent.com/theochem/B3DB/6017a837f046/B3DB/B3DB_classification.tsv"
+    checksum: "sha256:47a160aea1551423ead2aab70b301fb1646aea03cf151fd614eb37c78fa55b82"
+    local_path: "resources/drugs/b3db/B3DB_classification.tsv"
+    description: "B3DB blood-brain barrier dataset, classification table - curated penetration labels and logBB values for the drug loader's barrier fields"
+
+  b3db_license:
+    branches: [shared]
+    # Fetched with the data because the dataset is redistributed with it.
+    url: "https://raw.githubusercontent.com/theochem/B3DB/6017a837f046/LICENSE"
+    checksum: "sha256:daaf3f7baeaf77358d4e5d0f48186b5ae971d79a30b85c228e7328c4d6ec600c"
+    local_path: "resources/drugs/b3db/LICENSE"
+    description: "B3DB licence (CC0 1.0 Universal), kept beside the data it covers"
+
   # --- Drug expression-perturbation signatures ---
   # These resources are *optional* (existing semantics: documentation marker
   # only) and *gated* (new semantics: default-deny in setup-resources unless

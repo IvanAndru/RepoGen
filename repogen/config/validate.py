@@ -170,6 +170,22 @@ def check_resources(config: PipelineConfig, *,
         )
     )
 
+    # B3DB fills the curated barrier label and some of the barrier logBB
+    # values. Without it the loader logs a warning and leaves those columns
+    # empty, exactly as it does without the UniChem mapping, so the pipeline
+    # still runs on a trimmed install; this check is what keeps the resulting
+    # drop in barrier coverage from being silent. The drug loader matches it
+    # by PubChem CID, so it is only useful once the UniChem mapping above has
+    # filled that column.
+    checks.append(
+        _file_check(
+            "B3DB barrier labels", BRANCH_A,
+            res / "drugs" / "b3db" / "B3DB_classification.tsv",
+            detail="fills the curated barrier label; matched by PubChem CID",
+            checksum=pinned.get("b3db_classification"),
+        )
+    )
+
     # --- Branch B -------------------------------------------------------
     sig_dir = res / "drug_signatures"
     gctx = sorted(sig_dir.glob("*.gctx")) if sig_dir.is_dir() else []

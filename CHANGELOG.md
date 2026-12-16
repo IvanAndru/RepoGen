@@ -161,6 +161,18 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ### Added
 
+- A curated blood-brain barrier dataset is installed as a resource,
+  `resources/drugs/b3db/B3DB_classification.tsv`, with its licence beside it
+  and its checksum pinned. The download is pinned to a repository commit
+  rather than a branch, because two versions of the file have been published
+  and a branch name resolves to whichever is current; the project's companion
+  regression table is not fetched, its rows being exactly the rows of this
+  file that already carry a numeric value. `repogen validate` reports the
+  file under Branch A, so a run without it is not silent, and the pipeline
+  still runs without it in the same way it runs without the UniChem mapping.
+  `docs/data_requirements.md` section 5.10 records what the file is matched on
+  and how far its labels can be trusted.
+
 - Nine columns in the drug table say where each affinity came from and why
   one is absent: `affinity_source`, `affinity_record_id`,
   `affinity_assay_id`, `affinity_assay_type` and `affinity_relation` name

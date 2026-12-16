@@ -64,6 +64,8 @@ def _populate_all(tmp_path: Path) -> None:
     (res / "drugs").mkdir(parents=True)
     (res / "drugs" / "chembl_35.db").write_text("x")
     (res / "drugs" / "src1src22.txt.gz").write_text("x")
+    (res / "drugs" / "b3db").mkdir(parents=True)
+    (res / "drugs" / "b3db" / "B3DB_classification.tsv").write_text("x")
     (res / "pathways").mkdir(parents=True)
     (res / "pathways" / "c5.all.gmt").write_text("x")
     (res / "drug_signatures").mkdir(parents=True)
@@ -186,6 +188,21 @@ class TestResourceChecks:
         unichem = [c for c in checks if "UniChem" in c.name]
         assert len(unichem) == 1
         assert not unichem[0].ok
+
+    def test_b3db_is_checked(self, tmp_path: Path) -> None:
+        """The curated barrier label comes from this file alone.
+
+        Without it the loader leaves the label columns empty and logs a
+        warning, the same way it behaves without the UniChem mapping, so the
+        drop in barrier coverage would otherwise be silent.
+        """
+        _populate_all(tmp_path)
+        (tmp_path / "resources" / "drugs" / "b3db" / "B3DB_classification.tsv").unlink()
+        with patch("repogen.config.validate.shutil.which", return_value="/usr/bin/tool"):
+            checks = check_resources(_config(tmp_path))
+        b3db = [c for c in checks if "B3DB" in c.name]
+        assert len(b3db) == 1
+        assert not b3db[0].ok
 
 
 class TestPinnedVersions:

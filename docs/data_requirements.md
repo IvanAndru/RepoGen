@@ -373,6 +373,38 @@ boxed warning marks a drug that stays on the market and sets
 own record, so a missing phase is written as 0, ChEMBL's 0.5 (early phase 1)
 as 0, and its -1 (clinical, phase unknown) is passed through unchanged.
 
+### 5.10 `b3db_classification`: curated blood-brain barrier labels
+
+Installed by the automatic setup in section 4. One file,
+`resources/drugs/b3db/B3DB_classification.tsv`, with its licence beside it;
+the project also publishes a regression table, which is not fetched because it
+is redundant (its rows are exactly the rows of this file that carry a `logBB`).
+
+The download is pinned to a repository commit rather than a branch, because
+two versions of these files have been published and a branch name is whatever
+it points at on the day. `repogen validate` reports the file, with its
+checksum, under Branch A.
+
+This file fills the curated barrier label and some of the barrier `logBB`
+values. It is matched to our drugs **by PubChem CID only**, so it is useful
+only once the UniChem mapping of section 5.3 has filled `drug_pubchem_cid`:
+without that mapping the label columns stay empty even when this file is
+present. Matching by structure was measured and rejected, because it reaches
+only two molecules the identifier route does not.
+
+Two things to know before using the columns.
+
+Only the dataset's groups A and B are read as curated labels. Group C carries
+a label whose source does not state the threshold it used, so it is kept
+separately and excluded from every headline summary, and group D is not read
+at all.
+
+**The label is not a measurement, and it disagrees with measured values.** Of
+the control drugs this project scores against, it places two of ten on the
+wrong side, both of them drugs whose brain entry is limited by efflux rather
+than by physicochemistry. A measured unbound brain-to-plasma ratio is the
+quantity to prefer wherever a drug has one.
+
 ## 6) Regenerate derived resources and re-check status
 
 If a derived file was generated before a code fix, delete it first so it is rebuilt cleanly:
