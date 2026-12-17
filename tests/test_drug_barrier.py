@@ -291,3 +291,218 @@ class TestAdmission:
         assert logbb_from_ratio(-1.0) is None
         assert logbb_from_ratio(0.1) == pytest.approx(-1.0)
         assert logbb_from_ratio(1.0) == pytest.approx(0.0)
+
+
+# --- Reading from a database and from the curated file ----------------------
+
+
+def _barrier_db(tmp_path):
+    """A minimal ChEMBL-shaped database holding one drug per case under test."""
+    import sqlite3
+
+    path = tmp_path / "chembl_mini.db"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE molecule_hierarchy (molregno INTEGER, parent_molregno INTEGER);
+        CREATE TABLE assays (
+            assay_id INTEGER, description TEXT, assay_organism TEXT, tid INTEGER
+        );
+        CREATE TABLE target_dictionary (tid INTEGER, chembl_id TEXT);
+        CREATE TABLE activities (
+            activity_id INTEGER, assay_id INTEGER, molregno INTEGER,
+            standard_type TEXT, standard_relation TEXT,
+            standard_value REAL, standard_units TEXT
+        );
+        CREATE TABLE compound_properties (
+            molregno INTEGER, cx_logp REAL, cx_logd REAL, mw_freebase REAL,
+            psa REAL, hbd INTEGER, cx_most_bpka REAL
+        );
+        """
+    )
+    # Assay 1 names the brain; assay 2 does not; assay 3 is the transporter.
+    conn.executemany(
+        "INSERT INTO assays VALUES (?,?,?,?)",
+        [
+            (1, "Brain to plasma ratio in rat", "Rattus norvegicus", 10),
+            (2, "Binding affinity at the receptor", "Homo sapiens", 10),
+            (3, "Efflux ratio across a monolayer", "Homo sapiens", 99),
+        ],
+    )
+    conn.execute("INSERT INTO target_dictionary VALUES (99, 'CHEMBL4302')")
+    conn.executemany(
+        "INSERT INTO activities VALUES (?,?,?,?,?,?,?)",
+        [
+            # 1: an unbound ratio, admitted
+            (101, 1, 1, "K(p,uu,brain)", "=", 0.42, None),
+            # 2: a total ratio recorded as a percentage, divided by 100
+            (102, 1, 2, "BPR", "=", 13.8, "%"),
+            # 3: a bound, refused
+            (103, 1, 3, "BPR", "<", 0.5, None),
+            # 4: a permeability under an admitted type, refused on units
+            (104, 1, 4, "Kp", "=", 27.0, "10^-6 cm/s"),
+            # 5: a distribution volume under an admitted type, refused on units
+            (105, 1, 5, "Kp", "=", 29.0, "ml/g"),
+            # 6: a logBB recorded directly
+            (106, 1, 6, "logBB", "=", -0.3, None),
+            # 7: a total ratio of zero, which has no logarithm
+            (107, 1, 7, "BPR", "=", 0.0, None),
+            # 8: an ordinary pharmacology assay that happens to be on the drug
+            (108, 2, 8, "Ki", "=", 5.0, "nM"),
+            # 9: an efflux substrate readout
+            (109, 3, 9, "Ratio_Papp", "=", 12.0, None),
+            # 9 again: an inhibition readout on the transporter, not a substrate
+            (110, 3, 9, "IC50", "=", 100.0, "nM"),
+            # 10: a salt, whose measurement must reach its parent
+            (111, 1, 11, "K(p,uu,brain)", "=", 0.9, None),
+        ],
+    )
+    conn.execute("INSERT INTO molecule_hierarchy VALUES (11, 10)")
+    conn.execute(
+        "INSERT INTO compound_properties VALUES (12, 3.0, 2.0, 360.0, 90.0, 0, 8.0)"
+    )
+    conn.commit()
+    return conn
+
+
+class TestReadingFromChembl:
+    @pytest.fixture()
+    def conn(self, tmp_path):
+        return _barrier_db(tmp_path)
+
+    @staticmethod
+    def _read(conn, mapping):
+        from repogen.data.drug_barrier import read_chembl_barrier
+
+        return read_chembl_barrier(conn, mapping)
+
+    def test_an_unbound_activity_becomes_an_unbound_ratio(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL1": 1})
+        assert got["CHEMBL1"].unbound.value == pytest.approx(0.42)
+        assert got["CHEMBL1"].unbound.standard_type == "K(p,uu,brain)"
+        assert got["CHEMBL1"].unbound.species == "Rattus norvegicus"
+
+    def test_a_percentage_ratio_is_divided_by_one_hundred(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL2": 2})
+        assert got["CHEMBL2"].total_ratio.value == pytest.approx(0.138)
+
+    def test_a_bound_is_not_admitted(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL3": 3})
+        assert "CHEMBL3" not in got
+
+    @pytest.mark.parametrize("cid,molregno", [("CHEMBL4", 4), ("CHEMBL5", 5)])
+    def test_an_admitted_type_with_other_units_is_refused(
+        self, conn, cid, molregno
+    ) -> None:
+        """A permeability and a distribution volume are not ratios."""
+        got = self._read(conn, {cid: molregno})
+        assert cid not in got
+
+    def test_a_recorded_logbb_is_used_as_recorded(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL6": 6})
+        assert got["CHEMBL6"].logbb == pytest.approx(-0.3)
+        assert got["CHEMBL6"].logbb_source == "chembl"
+
+    def test_a_zero_ratio_leaves_the_log_empty(self, conn) -> None:
+        """The measured ratio is kept; no floor is invented for the log."""
+        got = self._read(conn, {"CHEMBL7": 7})
+        assert got["CHEMBL7"].total_ratio.value == 0.0
+        assert got["CHEMBL7"].logbb is None
+
+    def test_pharmacology_on_a_drug_is_not_barrier_evidence(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL8": 8})
+        assert "CHEMBL8" not in got
+
+    def test_only_a_substrate_readout_becomes_an_efflux_ratio(self, conn) -> None:
+        """An inhibition readout on the transporter is a different claim."""
+        got = self._read(conn, {"CHEMBL9": 9})
+        assert got["CHEMBL9"].efflux.value == pytest.approx(12.0)
+        assert got["CHEMBL9"].efflux.n_measurements == 1
+
+    def test_a_salts_measurement_reaches_its_parent(self, conn) -> None:
+        """Both the salt and the parent carry the parent's evidence."""
+        got = self._read(conn, {"CHEMBL10": 10, "CHEMBL10_SALT": 10})
+        assert got["CHEMBL10"].unbound.value == pytest.approx(0.9)
+        assert got["CHEMBL10_SALT"].unbound.value == pytest.approx(0.9)
+
+    def test_the_score_is_computed_from_the_properties_table(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL12": 12})
+        assert got["CHEMBL12"].score == pytest.approx(6.0)
+        assert got["CHEMBL12"].score_terms == 6
+
+    def test_a_drug_with_nothing_recorded_is_left_out(self, conn) -> None:
+        got = self._read(conn, {"CHEMBL999": 999})
+        assert "CHEMBL999" not in got
+
+    def test_a_trimmed_export_costs_only_its_own_field(self, conn) -> None:
+        """A missing properties table loses the score and nothing else."""
+        conn.execute("DROP TABLE compound_properties")
+        got = self._read(conn, {"CHEMBL1": 1, "CHEMBL12": 12})
+        assert got["CHEMBL1"].unbound.value == pytest.approx(0.42)
+        assert "CHEMBL12" not in got
+
+    def test_no_drugs_asked_about_reads_nothing(self, conn) -> None:
+        assert self._read(conn, {}) == {}
+
+
+class TestReadingB3db:
+    @staticmethod
+    def _write(tmp_path, rows):
+        header = (
+            "NO.\tcompound_name\tIUPAC_name\tSMILES\tCID\tlogBB\tBBB+/BBB-"
+            "\tInchi\tthreshold\treference\tgroup\tcomments"
+        )
+        lines = [header]
+        for n, (cid, logbb, label, group) in enumerate(rows, start=1):
+            lines.append(
+                f"{n}\tname{n}\tiupac\tCCO\t{cid}\t{logbb}\t{label}"
+                f"\tInChI=1S/x\t-1\tref\t{group}\t"
+            )
+        path = tmp_path / "b3db.tsv"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_groups_a_and_b_are_read_and_d_is_not(self, tmp_path) -> None:
+        from repogen.data.drug_barrier import read_b3db
+
+        path = self._write(tmp_path, [
+            ("111", "1.3", "BBB+", "A"),
+            ("222", "", "BBB-", "B"),
+            ("333", "", "BBB+", "C"),
+            ("444", "", "BBB+", "D"),
+        ])
+        got = read_b3db(path)
+        assert set(got) == {"111", "222", "333"}
+        assert got["111"].logbb == pytest.approx(1.3)
+        assert got["333"].group == "C"
+
+    def test_a_cid_written_as_a_float_is_normalised(self, tmp_path) -> None:
+        from repogen.data.drug_barrier import read_b3db
+
+        got = read_b3db(self._write(tmp_path, [("555.0", "", "BBB+", "A")]))
+        assert "555" in got
+
+    def test_a_cid_labelled_both_ways_is_dropped(self, tmp_path) -> None:
+        """There is no basis for preferring one of two disagreeing labels."""
+        from repogen.data.drug_barrier import read_b3db
+
+        got = read_b3db(self._write(tmp_path, [
+            ("777", "", "BBB+", "A"),
+            ("777", "", "BBB-", "B"),
+        ]))
+        assert "777" not in got
+
+    def test_a_repeated_cid_that_agrees_is_kept_once(self, tmp_path) -> None:
+        from repogen.data.drug_barrier import read_b3db
+
+        got = read_b3db(self._write(tmp_path, [
+            ("888", "", "BBB+", "A"),
+            ("888", "", "BBB+", "A"),
+        ]))
+        assert got["888"].label == "BBB+"
+
+    def test_a_row_with_no_cid_cannot_be_matched(self, tmp_path) -> None:
+        from repogen.data.drug_barrier import read_b3db
+
+        got = read_b3db(self._write(tmp_path, [("", "", "BBB+", "A")]))
+        assert got == {}

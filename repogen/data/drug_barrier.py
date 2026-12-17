@@ -24,9 +24,12 @@ Nothing in RepoGen weights by any of these columns.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Optional
+
+logger = logging.getLogger(__name__)
 
 #: Unbound brain-to-plasma ratio, the quantity that corresponds to target
 #: engagement. ChEMBL records it under these standard types.
@@ -438,3 +441,351 @@ class DrugBarrier:
             label=self.label,
             label_group=self.label_group,
         )
+
+
+# --- Reading the evidence ---------------------------------------------------
+
+#: Admitted barrier activities, driven from the assays that match rather than
+#: from the drug list: there are a few thousand such rows in ChEMBL 35 against
+#: six figures of drugs, so selecting the activities and mapping them back to
+#: drugs is far cheaper than asking about every drug.
+#:
+#: The description filter is what keeps ordinary pharmacology out. ChEMBL's
+#: bare ``Ratio``, ``Ratio AUC`` and ``Distribution ratio`` are excluded
+#: entirely by the type lists above, because the same names carry efflux
+#: ratios: one control drug has a mouse ``Ratio`` of 50, which can only be an
+#: efflux ratio, and reading it as a brain-to-plasma ratio would mix quantities
+#: (criterion A3).
+QUERY_BARRIER_ACTIVITIES = """\
+SELECT act.standard_type,
+       act.standard_relation,
+       act.standard_value,
+       act.standard_units,
+       act.activity_id,
+       ass.assay_organism,
+       COALESCE(mh.parent_molregno, act.molregno) AS parent_molregno
+FROM activities act
+JOIN assays ass ON ass.assay_id = act.assay_id
+LEFT JOIN molecule_hierarchy mh ON mh.molregno = act.molregno
+WHERE act.standard_type IN ({types})
+  AND act.standard_value IS NOT NULL
+  AND (LOWER(ass.description) LIKE '%brain%'
+       OR LOWER(ass.description) LIKE '%logbb%'
+       OR LOWER(ass.description) LIKE '%kp,uu%')
+"""
+
+#: Substrate readouts on P-glycoprotein. The target is named rather than
+#: hard-coded as a numeric id so a different ChEMBL release still resolves it.
+QUERY_EFFLUX_ACTIVITIES = """\
+SELECT act.standard_type,
+       act.standard_relation,
+       act.standard_value,
+       act.standard_units,
+       act.activity_id,
+       ass.assay_organism,
+       COALESCE(mh.parent_molregno, act.molregno) AS parent_molregno
+FROM activities act
+JOIN assays ass ON ass.assay_id = act.assay_id
+JOIN target_dictionary td ON td.tid = ass.tid
+LEFT JOIN molecule_hierarchy mh ON mh.molregno = act.molregno
+WHERE td.chembl_id = 'CHEMBL4302'
+  AND act.standard_type IN ({types})
+  AND act.standard_value IS NOT NULL
+"""
+
+#: The six inputs of the computed score, as ChEMBL records them.
+QUERY_COMPOUND_PROPERTIES = """\
+SELECT molregno, cx_logp, cx_logd, mw_freebase, psa, hbd, cx_most_bpka
+FROM compound_properties
+WHERE molregno IN ({placeholders})
+"""
+
+#: Tables each read needs. A trimmed export is missing some of them, and each
+#: field is independent, so a missing table costs its own column and no other.
+TABLES_BARRIER = ("activities", "assays", "molecule_hierarchy")
+TABLES_EFFLUX = ("activities", "assays", "target_dictionary", "molecule_hierarchy")
+TABLES_PROPERTIES = ("compound_properties",)
+
+
+def _existing_tables(conn) -> set[str]:
+    return {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+
+
+def _in_chunks(conn, query: str, values: list[int], size: int = 900):
+    """Run a query whose placeholders hold *values*, a chunk at a time.
+
+    SQLite caps the variables in one statement, and the molregno list runs to
+    six figures, so the read is split. Results are concatenated in the order
+    the chunks were read; nothing downstream depends on that order.
+    """
+    out = []
+    for start in range(0, len(values), size):
+        chunk = values[start:start + size]
+        placeholders = ",".join("?" * len(chunk))
+        out.extend(conn.execute(query.format(placeholders=placeholders), chunk))
+    return out
+
+
+def _quantity_of_type(standard_type: Optional[str]) -> Optional[str]:
+    """Which quantity a ChEMBL standard type belongs to, if any."""
+    if standard_type is None:
+        return None
+    text = str(standard_type).strip()
+    if text in UNBOUND_TYPES:
+        return "unbound"
+    if text in TOTAL_RATIO_TYPES:
+        return "total_ratio"
+    if text in LOGBB_TYPES:
+        return "logbb"
+    return None
+
+
+def _admitted_rows(rows, as_logbb: bool):
+    """Keep the rows that are an exact measurement of a ratio.
+
+    Three filters, each from a decision rather than from taste: a bound is not
+    a measurement, a unit other than unitless or percent means the row is some
+    other quantity under an admitted type, and a value that cannot be read as a
+    number is no value at all. Rejected rows are counted by reason so the
+    caller can say why a drug has no value (criterion A10).
+    """
+    kept: list[tuple] = []
+    rejected = {"relation": 0, "units": 0, "value": 0}
+    for standard_type, relation, value, units, activity_id, organism, parent in rows:
+        if not admits_relation(relation):
+            rejected["relation"] += 1
+            continue
+        if as_logbb:
+            try:
+                number = float(value)
+            except (TypeError, ValueError):
+                rejected["value"] += 1
+                continue
+            if not math.isfinite(number):
+                rejected["value"] += 1
+                continue
+        else:
+            number = ratio_in_units(value, units)
+            if number is None:
+                rejected["units"] += 1
+                continue
+        kept.append((number, standard_type, organism, activity_id, parent))
+    return kept, rejected
+
+
+@dataclass(frozen=True)
+class B3dbEntry:
+    """One B3DB molecule's curated label and its numeric value, if any."""
+
+    label: Optional[str] = None
+    group: Optional[str] = None
+    logbb: Optional[float] = None
+
+
+def read_b3db(path) -> dict[str, B3dbEntry]:
+    """B3DB's curated labels, keyed by PubChem CID as a string.
+
+    Only groups A and B carry a label this reads as evidence: group C's sources
+    do not state the threshold they used and group D's disagree, so C is kept
+    with its group recorded and D is not read at all. A CID that appears twice
+    with different labels is dropped rather than resolved, because there is no
+    basis for preferring one (record 056).
+
+    Matching is by PubChem CID alone. B3DB also ships a full InChI, and so does
+    ChEMBL, so the two could be matched on structure without any toolkit; that
+    route was measured and reaches two molecules the identifier route does not,
+    so it is not used.
+    """
+    import csv
+
+    entries: dict[str, B3dbEntry] = {}
+    conflicting: set[str] = set()
+    with open(path, newline="", encoding="utf-8") as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            group = (row.get("group") or "").strip()
+            if group == "D":
+                continue
+            cid = (row.get("CID") or "").strip()
+            if not cid:
+                continue
+            # A CID may be written as a float by whatever wrote the file.
+            if cid.endswith(".0"):
+                cid = cid[:-2]
+            label = (row.get("BBB+/BBB-") or "").strip() or None
+            raw = (row.get("logBB") or "").strip()
+            try:
+                logbb = float(raw) if raw else None
+            except ValueError:
+                logbb = None
+            entry = B3dbEntry(label=label, group=group or None, logbb=logbb)
+            if cid in entries and entries[cid] != entry:
+                if entries[cid].label != entry.label:
+                    conflicting.add(cid)
+                continue
+            entries[cid] = entry
+    for cid in conflicting:
+        entries.pop(cid, None)
+    return entries
+
+
+def read_chembl_barrier(
+    conn,
+    parent_molregno_of_cid: dict[str, int],
+) -> dict[str, DrugBarrier]:
+    """Every barrier and efflux value ChEMBL holds, keyed by drug.
+
+    ``parent_molregno_of_cid`` maps each drug identifier to the molregno whose
+    record describes it, which is the parent's where there is a hierarchy edge.
+    Several identifiers can share a parent, a salt and its parent among them,
+    and each of them gets the parent's evidence.
+
+    The activity reads are driven from the assays that match rather than from
+    the drug list, because ChEMBL 35 holds a few thousand such rows against six
+    figures of drugs. The score's inputs are the one bulk read, and it is
+    chunked.
+
+    A drug with no admitted measurement of any quantity is left out of the
+    result rather than given an empty record, so a caller can tell "nothing
+    recorded" from "a record that says nothing".
+    """
+    if not parent_molregno_of_cid:
+        return {}
+
+    have = _existing_tables(conn)
+    cids_of_parent: dict[int, list[str]] = {}
+    for cid, parent in parent_molregno_of_cid.items():
+        if parent is not None:
+            cids_of_parent.setdefault(int(parent), []).append(cid)
+
+    per_parent: dict[int, dict[str, object]] = {}
+
+    def _collect(query_template: str, types: tuple[str, ...], tables, what: str,
+                 bucket: str) -> None:
+        missing = [t for t in tables if t not in have]
+        if missing:
+            logger.info(
+                "ChEMBL export has no %s table, so %s is not read",
+                " or ".join(missing), what,
+            )
+            return
+        placeholders = ",".join("?" * len(types))
+        rows = list(conn.execute(query_template.format(types=placeholders), types))
+        if bucket == "logbb":
+            kept, rejected = _admitted_rows(rows, as_logbb=True)
+        else:
+            kept, rejected = _admitted_rows(rows, as_logbb=False)
+        logger.info(
+            "ChEMBL %s: %d rows read, %d admitted "
+            "(%d rejected as a bound, %d for units, %d unreadable)",
+            what, len(rows), len(kept),
+            rejected["relation"], rejected["units"], rejected["value"],
+        )
+        for number, standard_type, organism, activity_id, parent in kept:
+            if parent is None:
+                continue
+            slot = per_parent.setdefault(int(parent), {})
+            slot.setdefault(bucket, []).append(
+                (number, standard_type, organism, activity_id)
+            )
+
+    # The three barrier quantities come from one query over all admitted types,
+    # then split by which quantity each type belongs to.
+    barrier_types = UNBOUND_TYPES + TOTAL_RATIO_TYPES + LOGBB_TYPES
+    missing_barrier = [t for t in TABLES_BARRIER if t not in have]
+    if missing_barrier:
+        logger.info(
+            "ChEMBL export has no %s table, so no barrier measurement is read",
+            " or ".join(missing_barrier),
+        )
+        rows = []
+    else:
+        placeholders = ",".join("?" * len(barrier_types))
+        rows = list(
+            conn.execute(
+                QUERY_BARRIER_ACTIVITIES.format(types=placeholders), barrier_types
+            )
+        )
+    by_quantity: dict[str, list[tuple]] = {"unbound": [], "total_ratio": [], "logbb": []}
+    for row in rows:
+        quantity = _quantity_of_type(row[0])
+        if quantity is not None:
+            by_quantity[quantity].append(row)
+
+    totals = {"relation": 0, "units": 0, "value": 0}
+    for quantity, quantity_rows in by_quantity.items():
+        kept, rejected = _admitted_rows(quantity_rows, as_logbb=(quantity == "logbb"))
+        for key in totals:
+            totals[key] += rejected[key]
+        for number, standard_type, organism, activity_id, parent in kept:
+            if parent is None:
+                continue
+            slot = per_parent.setdefault(int(parent), {})
+            slot.setdefault(quantity, []).append(
+                (number, standard_type, organism, activity_id)
+            )
+    if rows:
+        logger.info(
+            "ChEMBL barrier measurements: %d rows read, %d rejected as a bound, "
+            "%d for units that are not a ratio, %d unreadable",
+            len(rows), totals["relation"], totals["units"], totals["value"],
+        )
+
+    _collect(
+        QUERY_EFFLUX_ACTIVITIES, EFFLUX_TYPES, TABLES_EFFLUX,
+        "P-glycoprotein substrate readouts", "efflux",
+    )
+
+    # The score's inputs, the one read keyed on the drug list.
+    properties: dict[int, tuple] = {}
+    if all(t in have for t in TABLES_PROPERTIES):
+        molregnos = sorted(cids_of_parent)
+        for row in _in_chunks(conn, QUERY_COMPOUND_PROPERTIES, molregnos):
+            properties[int(row[0])] = tuple(row[1:])
+    else:
+        logger.info(
+            "ChEMBL export has no compound_properties table, so the computed "
+            "score is not written"
+        )
+
+    out: dict[str, DrugBarrier] = {}
+    for parent, cids in cids_of_parent.items():
+        slot = per_parent.get(parent, {})
+        props = properties.get(parent)
+        score, n_terms = (None, 0)
+        if props is not None:
+            clogp, clogd, mw, psa, hbd, bpka = props
+            score, n_terms = barrier_score(
+                clogp=clogp, clogd=clogd, mw=mw, tpsa=psa, hbd=hbd, basic_pka=bpka
+            )
+        unbound = reduce_measurements(list(slot.get("unbound", [])))
+        total = reduce_measurements(list(slot.get("total_ratio", [])))
+        logbb_rows = reduce_measurements(list(slot.get("logbb", [])))
+        efflux = reduce_measurements(list(slot.get("efflux", [])))
+
+        # A total ratio and a logBB are the same quantity. Where ChEMBL holds a
+        # logBB directly it is used as recorded; otherwise the total ratio is
+        # converted, and a ratio at or below zero has no logarithm and leaves
+        # the column empty rather than inventing a floor.
+        logbb_chembl = logbb_rows.value
+        if logbb_chembl is None:
+            logbb_chembl = logbb_from_ratio(total.value)
+
+        if (
+            unbound.value is None and total.value is None
+            and logbb_chembl is None and efflux.value is None and score is None
+        ):
+            continue
+        record = DrugBarrier(
+            unbound=unbound,
+            total_ratio=total,
+            logbb_chembl=logbb_chembl,
+            efflux=efflux,
+            score=score,
+            score_terms=n_terms,
+        )
+        for cid in cids:
+            out[cid] = record
+    return out
