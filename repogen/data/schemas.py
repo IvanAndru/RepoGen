@@ -180,6 +180,7 @@ DRUG_TARGET_OPTIONAL: dict[str, type] = {
     "indication_mesh": object,
     "molecule_type": str,
     "is_withdrawn": bool,
+    "has_boxed_warning": bool,
     "source_pmids": object,
     # Written after the schema is finalised, by the drug-loader CLI
     # (records 042, 044, 045, 047); in the row model since 2.1.0 and

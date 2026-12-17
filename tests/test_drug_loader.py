@@ -1763,6 +1763,35 @@ class TestPropagateChemblAtcToRemapped:
         assert out["atc_codes"].iloc[0] == ["L01XA01"]
 
 
+class TestSchemaStaysDescribed:
+    """The row model and the optional-column list must not drift apart.
+
+    Criterion A12 asks that a new column appear in both. The list had fallen
+    four columns behind the row model once before, and this check exists
+    because adding a column to the model and forgetting the list is silent:
+    nothing fails, the column simply stops being described.
+    """
+
+    def test_every_optional_field_is_in_the_optional_list(self) -> None:
+        from repogen.data.schemas import DRUG_TARGET_OPTIONAL, DrugTargetRecordRow
+
+        undescribed = sorted(
+            name
+            for name, field in DrugTargetRecordRow.model_fields.items()
+            if not field.is_required() and name not in DRUG_TARGET_OPTIONAL
+        )
+        assert not undescribed, (
+            "optional columns in the row model but missing from "
+            f"DRUG_TARGET_OPTIONAL: {undescribed}"
+        )
+
+    def test_the_optional_list_names_nothing_the_model_lacks(self) -> None:
+        from repogen.data.schemas import DRUG_TARGET_OPTIONAL, DrugTargetRecordRow
+
+        unknown = sorted(set(DRUG_TARGET_OPTIONAL) - set(DrugTargetRecordRow.model_fields))
+        assert not unknown, f"described but not in the row model: {unknown}"
+
+
 class TestFinalizeSchemaStrict:
     """Defensive net: _finalize_schema drops non-schema columns."""
 
