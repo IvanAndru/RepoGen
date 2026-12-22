@@ -789,3 +789,196 @@ def read_chembl_barrier(
         for cid in cids:
             out[cid] = record
     return out
+
+
+# --- Writing the columns onto the table -------------------------------------
+
+#: Every column the barrier step writes. One per quantity and its provenance,
+#: never one column per drug mixing kinds (criterion A3), plus the two derived
+#: columns that carry the hierarchy.
+BARRIER_COLUMNS: tuple[str, ...] = (
+    "barrier_kp_uu",
+    "barrier_kp_uu_n",
+    "barrier_kp_uu_type",
+    "barrier_kp_uu_species",
+    "barrier_kp_uu_n_species",
+    "barrier_kp_uu_activity_id",
+    "barrier_total_ratio",
+    "barrier_total_ratio_n",
+    "barrier_total_ratio_type",
+    "barrier_total_ratio_species",
+    "barrier_total_ratio_n_species",
+    "barrier_total_ratio_activity_id",
+    "barrier_logbb",
+    "barrier_logbb_source",
+    "barrier_label",
+    "barrier_label_group",
+    "barrier_label_source",
+    "barrier_score",
+    "barrier_score_terms",
+    "efflux_ratio",
+    "efflux_ratio_n",
+    "efflux_ratio_type",
+    "efflux_ratio_species",
+    "efflux_ratio_activity_id",
+    "barrier_call",
+    "barrier_call_source",
+)
+
+
+def annotate_with_barrier(
+    df,
+    chembl_barrier: dict,
+    b3db: Optional[dict] = None,
+):
+    """Write every barrier and efflux column onto the drug table.
+
+    Runs after de-duplication, like the identity and mechanism annotations
+    before it, so it cannot change which row survives. The values are per drug,
+    so every row of a drug carries the same ones.
+
+    The curated label is matched on ``drug_pubchem_cid``, which the UniChem
+    enrichment fills earlier in the loader. Without that column, or without the
+    curated file, the label columns stay empty and everything else is
+    unaffected; that is the same behaviour the loader already has when the
+    UniChem mapping is absent, and the resource check reports it so the loss of
+    coverage is not silent.
+
+    Columns are built whole rather than assigned in place, because a drug with
+    nothing recorded for a field needs an empty value and writing one into a
+    numeric or boolean column raises rather than widening it.
+    """
+    import pandas as pd
+
+    if df is None or len(df) == 0 or "drug_chembl_id" not in df.columns:
+        return df
+
+    df = df.copy()
+    for column in BARRIER_COLUMNS:
+        if column not in df.columns:
+            df[column] = pd.NA
+
+    cids = df["drug_chembl_id"].astype(object).astype(str)
+    b3db = b3db or {}
+
+    pubchem = None
+    if "drug_pubchem_cid" in df.columns and b3db:
+        pubchem = df["drug_pubchem_cid"].astype(object).map(
+            lambda v: "" if v is None or (isinstance(v, float) and math.isnan(v))
+            else str(v).strip().removesuffix(".0")
+        )
+    elif b3db:
+        logger.info(
+            "Barrier annotation: the table has no drug_pubchem_cid column, so "
+            "no curated label can be matched; every other column is unaffected"
+        )
+
+    def _label_of(index) -> Optional[B3dbEntry]:
+        if pubchem is None:
+            return None
+        return b3db.get(pubchem.iat[index])
+
+    records = [chembl_barrier.get(cid) for cid in cids]
+    labels = [_label_of(i) for i in range(len(df))] if pubchem is not None else [None] * len(df)
+
+    def _column(getter) -> "pd.Series":
+        return pd.Series(
+            [getter(record, label) for record, label in zip(records, labels)],
+            index=df.index, dtype="object",
+        )
+
+    def _q(name: str, attribute: str):
+        return lambda record, _label: (
+            getattr(getattr(record, name), attribute) if record is not None else None
+        )
+
+    df["barrier_kp_uu"] = _column(_q("unbound", "value"))
+    df["barrier_kp_uu_n"] = _column(_q("unbound", "n_measurements"))
+    df["barrier_kp_uu_type"] = _column(_q("unbound", "standard_type"))
+    df["barrier_kp_uu_species"] = _column(_q("unbound", "species"))
+    df["barrier_kp_uu_n_species"] = _column(_q("unbound", "n_species"))
+    df["barrier_kp_uu_activity_id"] = _column(_q("unbound", "activity_id"))
+
+    df["barrier_total_ratio"] = _column(_q("total_ratio", "value"))
+    df["barrier_total_ratio_n"] = _column(_q("total_ratio", "n_measurements"))
+    df["barrier_total_ratio_type"] = _column(_q("total_ratio", "standard_type"))
+    df["barrier_total_ratio_species"] = _column(_q("total_ratio", "species"))
+    df["barrier_total_ratio_n_species"] = _column(_q("total_ratio", "n_species"))
+    df["barrier_total_ratio_activity_id"] = _column(_q("total_ratio", "activity_id"))
+
+    df["efflux_ratio"] = _column(_q("efflux", "value"))
+    df["efflux_ratio_n"] = _column(_q("efflux", "n_measurements"))
+    df["efflux_ratio_type"] = _column(_q("efflux", "standard_type"))
+    df["efflux_ratio_species"] = _column(_q("efflux", "species"))
+    df["efflux_ratio_activity_id"] = _column(_q("efflux", "activity_id"))
+
+    df["barrier_score"] = _column(
+        lambda record, _label: record.score if record is not None else None
+    )
+    df["barrier_score_terms"] = _column(
+        lambda record, _label: record.score_terms if record is not None else None
+    )
+
+    df["barrier_label"] = _column(
+        lambda _record, label: label.label if label is not None else None
+    )
+    df["barrier_label_group"] = _column(
+        lambda _record, label: label.group if label is not None else None
+    )
+    df["barrier_label_source"] = _column(
+        lambda _record, label: "b3db" if label is not None else None
+    )
+
+    # The log-scale column takes ChEMBL's value where there is one and the
+    # curated file's otherwise, with the source named per value.
+    def _logbb(record, label):
+        if record is not None and record.logbb_chembl is not None:
+            return record.logbb_chembl
+        if label is not None and label.logbb is not None:
+            return label.logbb
+        return None
+
+    def _logbb_source(record, label):
+        if record is not None and record.logbb_chembl is not None:
+            return "chembl"
+        if label is not None and label.logbb is not None:
+            return "b3db"
+        return None
+
+    df["barrier_logbb"] = _column(_logbb)
+    df["barrier_logbb_source"] = _column(_logbb_source)
+
+    def _call(record, label) -> BarrierCall:
+        return resolve_call(
+            unbound_ratio=record.unbound.value if record is not None else None,
+            total_ratio=record.total_ratio.value if record is not None else None,
+            logbb=_logbb(record, label),
+            label=label.label if label is not None else None,
+            label_group=label.group if label is not None else None,
+        )
+
+    resolved = [_call(record, label) for record, label in zip(records, labels)]
+    df["barrier_call"] = pd.Series(
+        [c.call for c in resolved], index=df.index, dtype="object"
+    )
+    df["barrier_call_source"] = pd.Series(
+        [c.source for c in resolved], index=df.index, dtype="object"
+    )
+
+    n_drugs = df["drug_chembl_id"].nunique()
+    by_source: dict[str, int] = {}
+    for call, source in zip(df["barrier_call"], df["barrier_call_source"]):
+        if call != UNKNOWN:
+            by_source[source] = by_source.get(source, 0) + 1
+    logger.info(
+        "Barrier annotation: %d rows over %d drugs; calls by evidence kind %s; "
+        "%d rows carry an unbound ratio, %d a total ratio, %d a curated label, "
+        "%d a computed score, %d an efflux ratio",
+        len(df), n_drugs, by_source or "none",
+        int(df["barrier_kp_uu"].notna().sum()),
+        int(df["barrier_total_ratio"].notna().sum()),
+        int(df["barrier_label"].notna().sum()),
+        int(df["barrier_score"].notna().sum()),
+        int(df["efflux_ratio"].notna().sum()),
+    )
+    return df

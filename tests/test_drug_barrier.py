@@ -506,3 +506,148 @@ class TestReadingB3db:
 
         got = read_b3db(self._write(tmp_path, [("", "", "BBB+", "A")]))
         assert got == {}
+
+
+class TestAnnotatingTheTable:
+    @staticmethod
+    def _frame(**overrides):
+        import pandas as pd
+
+        data = {
+            "drug_chembl_id": ["CHEMBL1", "CHEMBL1", "CHEMBL2", "CHEMBL9"],
+            "drug_name": ["one", "one", "two", "nine"],
+            "drug_pubchem_cid": ["11", "11", "22", None],
+            "gene_symbol": ["A", "B", "C", "D"],
+        }
+        data.update(overrides)
+        return pd.DataFrame(data)
+
+    @staticmethod
+    def _evidence():
+        from repogen.data.drug_barrier import DrugBarrier, QuantityEvidence
+
+        return {
+            "CHEMBL1": DrugBarrier(
+                unbound=QuantityEvidence(5.5, 3, "K(p,uu,brain)", "rat", 1, 777),
+                score=4.2, score_terms=6,
+            ),
+            "CHEMBL2": DrugBarrier(
+                total_ratio=QuantityEvidence(0.05, 2, "BPR", "mouse", 1, 888),
+                logbb_chembl=-1.3,
+            ),
+        }
+
+    def _annotate(self, frame=None, evidence=None, b3db=None):
+        from repogen.data.drug_barrier import annotate_with_barrier
+
+        return annotate_with_barrier(
+            self._frame() if frame is None else frame,
+            self._evidence() if evidence is None else evidence,
+            b3db,
+        )
+
+    def test_every_column_is_written(self) -> None:
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+
+        out = self._annotate()
+        assert set(BARRIER_COLUMNS) <= set(out.columns)
+
+    def test_every_row_of_a_drug_carries_the_same_values(self) -> None:
+        """The values are per drug, so rows of one drug cannot disagree."""
+        out = self._annotate()
+        first, second = out.iloc[0], out.iloc[1]
+        assert first["barrier_kp_uu"] == second["barrier_kp_uu"]
+        assert first["barrier_call"] == second["barrier_call"]
+        assert first["barrier_call_source"] == second["barrier_call_source"]
+
+    def test_provenance_travels_with_the_value(self) -> None:
+        out = self._annotate()
+        row = out.iloc[0]
+        assert row["barrier_kp_uu"] == pytest.approx(5.5)
+        assert row["barrier_kp_uu_n"] == 3
+        assert row["barrier_kp_uu_type"] == "K(p,uu,brain)"
+        assert row["barrier_kp_uu_species"] == "rat"
+        assert row["barrier_kp_uu_activity_id"] == 777
+
+    def test_a_drug_with_nothing_recorded_gets_empty_values(self) -> None:
+        out = self._annotate()
+        row = out[out["drug_chembl_id"] == "CHEMBL9"].iloc[0]
+        assert pd_isna(row["barrier_kp_uu"])
+        assert pd_isna(row["barrier_score"])
+        assert row["barrier_call"] == UNKNOWN
+        assert row["barrier_call_source"] == ""
+
+    def test_a_curated_label_is_matched_on_the_pubchem_identifier(self) -> None:
+        from repogen.data.drug_barrier import B3dbEntry
+
+        out = self._annotate(b3db={"22": B3dbEntry("BBB+", "A", None)})
+        row = out[out["drug_chembl_id"] == "CHEMBL2"].iloc[0]
+        assert row["barrier_label"] == "BBB+"
+        assert row["barrier_label_group"] == "A"
+        assert row["barrier_label_source"] == "b3db"
+
+    def test_a_label_does_not_override_a_measured_ratio(self) -> None:
+        """The drug has a total ratio, so the label is recorded but not used."""
+        from repogen.data.drug_barrier import B3dbEntry
+
+        out = self._annotate(b3db={"22": B3dbEntry("BBB+", "A", None)})
+        row = out[out["drug_chembl_id"] == "CHEMBL2"].iloc[0]
+        assert row["barrier_label"] == "BBB+"
+        assert row["barrier_call"] == RESTRICTED
+        assert row["barrier_call_source"] == "total_ratio"
+
+    def test_chembl_wins_the_shared_log_column(self) -> None:
+        from repogen.data.drug_barrier import B3dbEntry
+
+        out = self._annotate(b3db={"22": B3dbEntry("BBB+", "A", 2.0)})
+        row = out[out["drug_chembl_id"] == "CHEMBL2"].iloc[0]
+        assert row["barrier_logbb"] == pytest.approx(-1.3)
+        assert row["barrier_logbb_source"] == "chembl"
+
+    def test_the_curated_value_fills_the_log_column_when_chembl_has_none(self) -> None:
+        from repogen.data.drug_barrier import B3dbEntry
+
+        out = self._annotate(b3db={"11": B3dbEntry("BBB+", "A", 1.1)})
+        row = out.iloc[0]
+        assert row["barrier_logbb"] == pytest.approx(1.1)
+        assert row["barrier_logbb_source"] == "b3db"
+
+    def test_without_the_identifier_column_only_labels_are_lost(self) -> None:
+        """The same behaviour the loader already has without the mapping."""
+        from repogen.data.drug_barrier import B3dbEntry
+
+        frame = self._frame()
+        frame = frame.drop(columns=["drug_pubchem_cid"])
+        out = self._annotate(frame=frame, b3db={"22": B3dbEntry("BBB+", "A", None)})
+        assert out["barrier_label"].isna().all()
+        assert out.iloc[0]["barrier_kp_uu"] == pytest.approx(5.5)
+
+    def test_an_empty_table_is_returned_unchanged(self) -> None:
+        import pandas as pd
+
+        empty = pd.DataFrame({"drug_chembl_id": []})
+        out = self._annotate(frame=empty)
+        assert len(out) == 0
+
+    def test_the_score_is_written_but_reaches_no_call(self) -> None:
+        """CHEMBL1 scores above the threshold; its call comes from the ratio."""
+        out = self._annotate()
+        row = out.iloc[0]
+        assert row["barrier_score"] == pytest.approx(4.2)
+        assert row["barrier_score_terms"] == 6
+        assert row["barrier_call_source"] == "unbound_ratio"
+
+    def test_a_score_alone_never_produces_a_call(self) -> None:
+        from repogen.data.drug_barrier import DrugBarrier
+
+        out = self._annotate(evidence={"CHEMBL1": DrugBarrier(score=6.0, score_terms=6)})
+        row = out.iloc[0]
+        assert row["barrier_score"] == pytest.approx(6.0)
+        assert row["barrier_call"] == UNKNOWN
+        assert row["barrier_call_source"] == ""
+
+
+def pd_isna(value) -> bool:
+    import pandas as pd
+
+    return bool(pd.isna(value))
