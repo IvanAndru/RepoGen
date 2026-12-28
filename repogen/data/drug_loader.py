@@ -265,10 +265,16 @@ def _annotate_barrier(
             for cid, molregno in chembl_name_index.parent_of_cid.items()
             if molregno is not None and cid in in_table
         }
+        # The shortfall is two different things and saying so matters: a
+        # placeholder identifier from PDSP or DGIdb that the index has never
+        # heard of, and a real ChEMBL molecule with no hierarchy row. Only the
+        # second is a gap in ChEMBL.
+        known = sum(1 for cid in in_table if cid in chembl_name_index.parent_of_cid)
         logger.info(
-            "Barrier evidence: reading ChEMBL for %d of the table's %d drugs "
-            "(%d have no molecule hierarchy entry)",
-            len(parents), len(in_table), len(in_table) - len(parents),
+            "Barrier evidence: reading ChEMBL for %d of the table's %d drugs; "
+            "%d carry an identifier the ChEMBL index does not know and %d are "
+            "known but have no molecule hierarchy row",
+            len(parents), len(in_table), len(in_table) - known, known - len(parents),
         )
         try:
             chembl_barrier = load_chembl_barrier(chembl_sqlite, parents)
