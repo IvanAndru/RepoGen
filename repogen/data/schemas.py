@@ -182,10 +182,12 @@ class DrugTargetRecordRow(BaseModel):
     efflux_ratio_type: Optional[str] = None
     efflux_ratio_species: Optional[str] = None
     efflux_ratio_activity_id: Optional[str] = None
-    # The resolved call and the evidence kind that produced it. Where no
-    # admitted evidence reaches a call, which is most drugs, the call is the
-    # string "unknown" and the source is empty; "unknown" means nothing was
-    # found and never that the drug is restricted.
+    # The resolved call and the evidence kind it was taken from. Three states,
+    # not two: a call with a source is a decision; "unknown" with a source
+    # means that kind was consulted and could not decide, which an unbound
+    # ratio inside its indeterminate band does; "unknown" with an empty source
+    # means nothing admitted was found, which is most drugs. No state here
+    # ever means the drug is restricted.
     barrier_call: Optional[str] = None
     barrier_call_source: Optional[str] = None
 

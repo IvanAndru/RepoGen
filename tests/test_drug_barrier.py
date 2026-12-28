@@ -653,3 +653,64 @@ def pd_isna(value) -> bool:
     import pandas as pd
 
     return bool(pd.isna(value))
+
+
+class TestTheThreeStatesOfACall:
+    """``barrier_call`` and ``barrier_call_source`` carry three states.
+
+    Documented in `docs/data_requirements.md` section 5.11 as a contract, and
+    measured on the shipped configuration at 3,194 drugs decided and 103
+    consulted but undecided, of which 59 carry a total ratio or a logBB and 8
+    a curated label that a fall-through would have used. The third state is
+    the one a reader is most likely to misread, so it is pinned here.
+    """
+
+    def test_a_decided_call_names_its_kind(self) -> None:
+        call = resolve_call(unbound_ratio=0.8)
+        assert (call.call, call.source) == (PENETRANT, "unbound_ratio")
+        call = resolve_call(unbound_ratio=0.05)
+        assert (call.call, call.source) == (RESTRICTED, "unbound_ratio")
+
+    def test_an_indeterminate_kind_is_unknown_but_still_named(self) -> None:
+        # The band is closed below and open above: penetrant at or above 0.3,
+        # restricted strictly below 0.1. The real table's 103 undecided drugs
+        # span 0.1 to 0.292, which is that band.
+        for ratio in (0.1, 0.2, 0.292, 0.2999):
+            call = resolve_call(unbound_ratio=ratio)
+            assert call.call == UNKNOWN, ratio
+            assert call.source == "unbound_ratio", (
+                f"an unbound ratio of {ratio} is undecided, and the column has "
+                "to say which kind was undecided about it"
+            )
+        # Either edge is a decision, not an absence of one.
+        assert resolve_call(unbound_ratio=0.3).call == PENETRANT
+        assert resolve_call(unbound_ratio=0.0999).call == RESTRICTED
+
+    def test_nothing_found_is_unknown_with_no_kind(self) -> None:
+        call = resolve_call()
+        assert (call.call, call.source) == (UNKNOWN, "")
+
+    def test_an_undecided_kind_does_not_fall_through(self) -> None:
+        """The measured behaviour of 59 drugs on the shipped configuration.
+
+        An unbound ratio in the indeterminate band must not be overridden by a
+        total ratio, a logBB or a curated label. Record 055 resolves on the
+        first kind that has a value, and every wrong call the audit scored came
+        from one of the kinds below the unbound ratio, so falling through would
+        trade a truthful "cannot tell" for a call from a kind that has been
+        wrong.
+        """
+        call = resolve_call(
+            unbound_ratio=0.2, total_ratio=5.0, logbb=0.7,
+            label="BBB+", label_group="A",
+        )
+        assert (call.call, call.source) == (UNKNOWN, "unbound_ratio")
+
+    def test_a_score_alone_never_reaches_any_state_but_the_third(self) -> None:
+        """594,913 drugs on the shipped configuration have only a score."""
+        call = resolve_call()
+        assert (call.call, call.source) == (UNKNOWN, "")
+        # The score is not a parameter of the resolution at all, which is the
+        # structural reason it cannot leak into a call.
+        import inspect
+        assert "score" not in inspect.signature(resolve_call).parameters

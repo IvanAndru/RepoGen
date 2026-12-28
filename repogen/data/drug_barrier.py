@@ -8,9 +8,21 @@ in its own column with its own provenance and never merged into a single
 
 Two derived columns carry the hierarchy instead. ``barrier_call`` is filled
 from the first kind that has a value for the drug, in the order unbound ratio,
-total ratio, curated label, and ``barrier_call_source`` names the kind that
-produced it. The computed score is written and exported but is deliberately
+total ratio, curated label, and ``barrier_call_source`` names the kind it was
+taken from. The computed score is written and exported but is deliberately
 excluded from that order, so an analysis can use it only by reaching for it.
+
+The pair is three states, not two, and the third is the interesting one:
+
+* a call of ``penetrant`` or ``restricted`` with a source, which is a decision;
+* ``unknown`` with a source, which means that kind was consulted and could not
+  decide - an unbound ratio inside the 0.1 to 0.3 band, where the literature
+  gives no cut. It is not the same as having nothing, and the hierarchy stops
+  there rather than falling through to a weaker kind, because the kind that
+  said "I cannot tell" is the kind that has never been wrong here. On the
+  shipped SCZ configuration this is 103 drugs, of which 59 carry a total ratio
+  or a logBB and 8 a curated label that a fall-through would have used;
+* ``unknown`` with an empty source, which means nothing admitted was found.
 
 What this data is worth is recorded honestly rather than implied. Every
 evidence kind here failed the audit's matched-pair control, and the failures

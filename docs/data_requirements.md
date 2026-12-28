@@ -458,9 +458,29 @@ ratio, the curated label got three of the ten it classifies wrong, and the
 score four of thirteen. So the one kind that has never been wrong here is also
 the one that exists for the fewest drugs.
 
-`barrier_call` is `unknown` for most drugs, with `barrier_call_source` empty.
-That means no admitted evidence reached a call, not that the drug is
-restricted, and the two must not be read the same way.
+**Read the two call columns as three states, not two.** A call of `penetrant`
+or `restricted` with a source is a decision. `unknown` with an **empty**
+source means nothing admitted was found, which is the case for almost every
+drug. `unknown` **with** a source means that kind was consulted and could not
+decide: an unbound ratio at or above 0.1 but below 0.3, the band where the
+literature gives no cut. The hierarchy deliberately stops there instead of
+falling through to a weaker kind, because the kind saying "I cannot tell" is
+the kind that has never been wrong here. On the shipped configuration 59 of
+those drugs carry a total ratio or a logBB, and 8 a curated label, that a
+fall-through would have used to produce a call.
+
+No state here ever means the drug is restricted. On the shipped SCZ
+configuration the three states are 3,194 drugs decided, 103 consulted and
+undecided, and 628,694 with nothing the hierarchy admits. Most of that last
+group is not empty: 594,913 of them have a calculated score, which is
+evidence the hierarchy does not accept rather than no evidence at all.
+
+**Coverage, so the columns are not over-read.** Of 631,991 drugs, an unbound
+ratio exists for 488 (0.08 per cent), a total ratio for 2,136, a logBB from
+either source for 2,478, a curated label for 1,646 and an efflux ratio for 58.
+The calculated score exists for 598,770, which is 94.7 per cent, and that
+lopsidedness is the reason it is outside the resolution order: admitting it
+would hand almost every drug in the table a call from the least accurate kind.
 
 Nothing in RepoGen weights, ranks or filters by any of these columns. They are
 reported for a reader to use with the provenance in front of them.
