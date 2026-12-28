@@ -132,6 +132,14 @@ rule load_drug_targets:
             f"{DRUGS_RES_DIR}/src1src22.txt.gz"
             if os.path.isfile(f"{DRUGS_RES_DIR}/src1src22.txt.gz") else None,
         ),
+        # The curated barrier labels (records 055, 056). Passed whether or not
+        # the file is there, unlike the UniChem flag above, so that a missing
+        # file is a warning in the loader's log rather than a flag that was
+        # quietly never built. The columns it fills are additive and nothing
+        # reads them, so an absent file costs coverage and nothing else.
+        barrier_flag=(
+            f"--barrier-labels {DRUGS_RES_DIR}/b3db/B3DB_classification.tsv"
+        ),
         # Parent/salt unification toggle. Defaults
         # to enabled; set drug_enrichment.parent_salt_unification:
         # false in config.yaml to disable (rollback / debugging).
@@ -161,6 +169,7 @@ rule load_drug_targets:
             {params.dgidb_flag} \
             {params.chembl_scope_flag} \
             {params.unichem_flag} \
+            {params.barrier_flag} \
             {params.psu_flag} \
             2>&1 | tee {log}
         """
@@ -204,6 +213,11 @@ rule load_drug_targets_expr:
             f"{DRUGS_RES_DIR}/src1src22.txt.gz"
             if os.path.isfile(f"{DRUGS_RES_DIR}/src1src22.txt.gz") else None,
         ),
+        # As in load_drug_targets above: always passed, so an absent file is
+        # a warning rather than a silently missing flag.
+        barrier_flag=(
+            f"--barrier-labels {DRUGS_RES_DIR}/b3db/B3DB_classification.tsv"
+        ),
         psu_flag=(
             "--parent-salt-unification"
             if config.get("drug_enrichment", {}).get(
@@ -238,6 +252,7 @@ rule load_drug_targets_expr:
             {params.dgidb_flag} \
             {params.chembl_scope_flag} \
             {params.unichem_flag} \
+            {params.barrier_flag} \
             {params.psu_flag} \
             {params.expression_sources_flag} \
             {params.creeds_flag} \

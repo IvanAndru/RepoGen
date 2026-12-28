@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import logging
 import sqlite3
 from pathlib import Path
 
@@ -1791,6 +1793,49 @@ class TestSchemaStaysDescribed:
         unknown = sorted(set(DRUG_TARGET_OPTIONAL) - set(DrugTargetRecordRow.model_fields))
         assert not unknown, f"described but not in the row model: {unknown}"
 
+    def test_every_barrier_column_is_described(self) -> None:
+        """The third list: what the barrier annotation actually writes.
+
+        The two checks above compare the model with the optional list. Neither
+        would notice a column the barrier step writes that appears in neither,
+        which is the same silence by a different route.
+        """
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+        from repogen.data.schemas import DRUG_TARGET_OPTIONAL, DrugTargetRecordRow
+
+        missing_from_model = sorted(
+            set(BARRIER_COLUMNS) - set(DrugTargetRecordRow.model_fields)
+        )
+        missing_from_list = sorted(set(BARRIER_COLUMNS) - set(DRUG_TARGET_OPTIONAL))
+        assert not missing_from_model, (
+            f"written by the barrier step but not in the row model: {missing_from_model}"
+        )
+        assert not missing_from_list, (
+            "written by the barrier step but not in DRUG_TARGET_OPTIONAL: "
+            f"{missing_from_list}"
+        )
+
+    def test_the_canonical_schema_carries_the_barrier_columns(self) -> None:
+        """_finalize_schema must not drop them as non-schema columns."""
+        import pandas as pd
+
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+        from repogen.data.drug_loader import _finalize_schema
+
+        df = pd.DataFrame({
+            "drug_name": ["a"],
+            "drug_chembl_id": ["CHEMBL1"],
+            "gene_symbol": ["GENE"],
+            "max_phase": [4],
+            "source": ["chembl"],
+            "confidence": ["high"],
+            "barrier_call": ["penetrant"],
+        })
+        out = _finalize_schema(df)
+        for column in BARRIER_COLUMNS:
+            assert column in out.columns, f"_finalize_schema dropped {column}"
+        assert out["barrier_call"].iloc[0] == "penetrant"
+
 
 class TestFinalizeSchemaStrict:
     """Defensive net: _finalize_schema drops non-schema columns."""
@@ -1831,6 +1876,12 @@ class TestFinalizeSchemaStrict:
             "has_boxed_warning", "source",
             "confidence", "source_pmids",
         }
+        # The barrier block is taken from the one place its columns and their
+        # types are declared rather than written out a fourth time; that it
+        # agrees with the row model and the optional list is what
+        # TestSchemaStaysDescribed checks (records 055 to 058, criterion A12).
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+        expected |= set(BARRIER_COLUMNS)
         assert set(out.columns) == expected
 
     def test_no_extra_cols_no_drop_log(self) -> None:
@@ -3743,3 +3794,301 @@ class TestAnnotateDrugIdentity:
         assert list(out["max_phase"]) == [1, 2, 3]
         out2 = annotate_drug_identity(frame, self._index({}))
         assert list(out2["drug_inchikey"]) == ["A", "B", "C"]
+
+
+def _barrier_wiring_db(tmp_path: Path) -> Path:
+    """A ChEMBL export small enough to read whole and complete enough to load.
+
+    One drug, ``CHEMBL700``, on one target, with an unbound brain ratio, an
+    efflux ratio and the properties the score needs, and a second drug,
+    ``CHEMBL800``, with no barrier evidence at all so the empty case is
+    exercised in the same table.
+    """
+    db_path = tmp_path / "wiring_chembl.db"
+    conn = sqlite3.connect(str(db_path))
+    c = conn.cursor()
+    c.executescript("""
+        CREATE TABLE molecule_dictionary (
+            molregno INTEGER PRIMARY KEY, chembl_id TEXT, pref_name TEXT,
+            max_phase REAL, molecule_type TEXT
+        );
+        CREATE TABLE molecule_hierarchy (
+            molregno INTEGER PRIMARY KEY, parent_molregno INTEGER
+        );
+        CREATE TABLE compound_structures (
+            molregno INTEGER PRIMARY KEY, standard_inchi_key TEXT,
+            canonical_smiles TEXT
+        );
+        CREATE TABLE drug_mechanism (
+            mec_id INTEGER PRIMARY KEY, molregno INTEGER, tid INTEGER,
+            mechanism_of_action TEXT, action_type TEXT
+        );
+        CREATE TABLE target_dictionary (
+            tid INTEGER PRIMARY KEY, chembl_id TEXT, pref_name TEXT,
+            target_type TEXT, organism TEXT
+        );
+        CREATE TABLE target_components (tid INTEGER, component_id INTEGER);
+        CREATE TABLE component_sequences (
+            component_id INTEGER PRIMARY KEY, accession TEXT
+        );
+        CREATE TABLE drug_warning (
+            warning_id INTEGER PRIMARY KEY, molregno INTEGER, warning_type TEXT
+        );
+        CREATE TABLE molecule_synonyms (molregno INTEGER, synonyms TEXT);
+        CREATE TABLE molecule_atc_classification (molregno INTEGER, level5 TEXT);
+        CREATE TABLE atc_classification (level5 TEXT, who_name TEXT);
+        CREATE TABLE drug_indication (molregno INTEGER, mesh_heading TEXT);
+        CREATE TABLE activities (
+            activity_id INTEGER PRIMARY KEY, molregno INTEGER, assay_id INTEGER,
+            standard_type TEXT, standard_relation TEXT, standard_value REAL,
+            standard_units TEXT, pchembl_value REAL, data_validity_comment TEXT
+        );
+        CREATE TABLE assays (
+            assay_id INTEGER PRIMARY KEY, tid INTEGER, assay_type TEXT,
+            description TEXT, assay_organism TEXT
+        );
+        CREATE TABLE compound_properties (
+            molregno INTEGER PRIMARY KEY, cx_logp REAL, cx_logd REAL,
+            mw_freebase REAL, psa REAL, hbd INTEGER, cx_most_bpka REAL
+        );
+    """)
+    c.executemany(
+        "INSERT INTO molecule_dictionary VALUES (?,?,?,?,?)",
+        [
+            (700, "CHEMBL700", "penetrant_drug", 4.0, "Small molecule"),
+            (800, "CHEMBL800", "unmeasured_drug", 4.0, "Small molecule"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO molecule_hierarchy VALUES (?,?)", [(700, 700), (800, 800)]
+    )
+    c.executemany(
+        "INSERT INTO compound_structures VALUES (?,?,?)",
+        [(700, "KEY700", "CCO"), (800, "KEY800", "CCN")],
+    )
+    c.executemany(
+        "INSERT INTO drug_mechanism VALUES (?,?,?,?,?)",
+        [
+            (1, 700, 1, "Receptor antagonist", "ANTAGONIST"),
+            (2, 800, 1, "Receptor antagonist", "ANTAGONIST"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO target_dictionary VALUES (?,?,?,?,?)",
+        [
+            (1, "CHEMBL1000", "Target one", "SINGLE PROTEIN", "Homo sapiens"),
+            # P-glycoprotein, the target the efflux read is keyed on.
+            (2, "CHEMBL4302", "P-glycoprotein", "SINGLE PROTEIN", "Homo sapiens"),
+        ],
+    )
+    c.executemany("INSERT INTO target_components VALUES (?,?)", [(1, 11), (2, 22)])
+    c.executemany(
+        "INSERT INTO component_sequences VALUES (?,?)", [(11, "P28223"), (22, "P08183")]
+    )
+    c.executemany(
+        "INSERT INTO assays VALUES (?,?,?,?,?)",
+        [
+            (1, 1, "B", "Binding affinity at the receptor", "Homo sapiens"),
+            (2, 1, "A", "Brain to plasma ratio in rat brain", "Rattus norvegicus"),
+            (3, 2, "A", "Efflux ratio across a cell monolayer", "Canis familiaris"),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO activities VALUES (?,?,?,?,?,?,?,?,?)",
+        [
+            (1, 700, 1, "Ki", "=", 5.0, "nM", 8.3, None),
+            (2, 800, 1, "Ki", "=", 9.0, "nM", 8.0, None),
+            # An unbound ratio above the penetrant band: the call must be
+            # taken from this and nothing else.
+            (3, 700, 2, "Kp,uu", "=", 0.8, None, None, None),
+            (4, 700, 3, "Ratio_Papp", "=", 1.5, None, None, None),
+        ],
+    )
+    c.executemany(
+        "INSERT INTO compound_properties VALUES (?,?,?,?,?,?,?)",
+        [
+            (700, 2.0, 1.0, 300.0, 50.0, 1, 7.0),
+            (800, 2.5, 1.5, 320.0, 60.0, 0, 7.5),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    return db_path
+
+
+class _WiringConverter:
+    """Maps the fixture's one accession, as GeneIDConverter would.
+
+    P08183 is deliberately unmapped: the efflux transporter is a target the
+    barrier read keys on, not a drug target the table should carry.
+    """
+
+    _RECORDS = {
+        "P28223": {
+            "symbol": "HTR2A",
+            "ensembl": "ENSG00000102468",
+            "entrez": 3356,
+        },
+    }
+
+    def get_full_record(self, identifier, id_type):
+        return self._RECORDS.get(str(identifier))
+
+    def batch_annotate(self, df, id_column, id_type):
+        out = df.copy()
+        out["gene_ensembl_id"] = [
+            (self._RECORDS.get(str(v)) or {}).get("ensembl") for v in out[id_column]
+        ]
+        return out
+
+
+class TestBarrierWiring:
+    """The barrier step has to run where ``drug_pubchem_cid`` is already filled.
+
+    This is the one check that pins the step's position. The curated label is
+    matched on that column, and ``_enrich_pubchem_cid`` fills it in
+    ``load_drug_targets`` after ``merge_sources`` has returned. Annotating
+    inside ``merge_sources``, beside the identity annotation where the branch
+    plan originally put it, matches no label at all while every measured
+    column fills normally, every test of the module passes and the comparison
+    against the previous run shows the columns arriving as expected. Only a
+    run through the whole loader with a real label file can tell the two
+    apart, so this test asserts a label lands.
+    """
+
+    def _unichem(self, tmp_path: Path) -> Path:
+        path = tmp_path / "src1src22.txt.gz"
+        with gzip.open(path, "wt", encoding="utf-8") as handle:
+            handle.write("From src:'1'\tTo src:'22'\n")
+            handle.write("CHEMBL700\t2244\n")
+            handle.write("CHEMBL800\t3672\n")
+        return path
+
+    def _b3db(self, tmp_path: Path) -> Path:
+        path = tmp_path / "B3DB_classification.tsv"
+        path.write_text(
+            "compound_name\tCID\tgroup\tBBB+/BBB-\tlogBB\n"
+            "penetrant_drug\t2244\tA\tBBB+\t0.4\n"
+            "another_drug\t9999\tA\tBBB-\t-1.6\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def _load(self, tmp_path: Path, **kwargs):
+        from repogen.data.drug_loader import load_drug_targets
+
+        return load_drug_targets(
+            chembl_sqlite=_barrier_wiring_db(tmp_path),
+            gene_id_converter=_WiringConverter(),
+            sources=["chembl"],
+            chembl_scope="mechanism_only",
+            **kwargs,
+        )
+
+    def test_a_curated_label_reaches_the_table(self, tmp_path: Path) -> None:
+        result = self._load(
+            tmp_path,
+            unichem_mapping=self._unichem(tmp_path),
+            barrier_labels=self._b3db(tmp_path),
+        )
+        row = result[result["drug_chembl_id"] == "CHEMBL700"].iloc[0]
+        assert row["drug_pubchem_cid"] == "2244"
+        assert row["barrier_label"] == "BBB+", (
+            "the curated label did not reach the table; the barrier step is "
+            "running before drug_pubchem_cid is filled"
+        )
+        assert row["barrier_label_group"] == "A"
+        assert row["barrier_label_source"] == "b3db"
+
+    def test_the_measured_ratio_wins_over_the_label(self, tmp_path: Path) -> None:
+        """Both sources speak for this drug; the hierarchy must pick one."""
+        result = self._load(
+            tmp_path,
+            unichem_mapping=self._unichem(tmp_path),
+            barrier_labels=self._b3db(tmp_path),
+        )
+        row = result[result["drug_chembl_id"] == "CHEMBL700"].iloc[0]
+        assert row["barrier_kp_uu"] == pytest.approx(0.8)
+        assert row["barrier_kp_uu_species"] == "Rattus norvegicus"
+        assert row["barrier_call"] == "penetrant"
+        assert row["barrier_call_source"] == "unbound_ratio"
+        # ChEMBL holds no logBB for it, so the curated file's value is used
+        # and says so (record 055).
+        assert row["barrier_logbb"] == pytest.approx(0.4)
+        assert row["barrier_logbb_source"] == "b3db"
+        assert row["efflux_ratio"] == pytest.approx(1.5)
+        assert row["efflux_ratio_species"] == "Canis familiaris"
+
+    def test_a_drug_with_no_evidence_carries_empty_columns(
+        self, tmp_path: Path
+    ) -> None:
+        result = self._load(
+            tmp_path,
+            unichem_mapping=self._unichem(tmp_path),
+            barrier_labels=self._b3db(tmp_path),
+        )
+        row = result[result["drug_chembl_id"] == "CHEMBL800"].iloc[0]
+        assert pd.isna(row["barrier_kp_uu"])
+        assert pd.isna(row["barrier_label"])
+        assert row["barrier_call"] == "unknown"
+        assert row["barrier_call_source"] == ""
+        # The score is calculated from properties, which this drug has, and is
+        # deliberately outside the call hierarchy (record 057).
+        assert not pd.isna(row["barrier_score"])
+
+    def test_the_columns_exist_without_either_resource(self, tmp_path: Path) -> None:
+        """One table shape whatever was available to read (criterion A10)."""
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+
+        result = self._load(tmp_path)
+        for column in BARRIER_COLUMNS:
+            assert column in result.columns, f"{column} missing without resources"
+        assert result["barrier_label"].isna().all()
+        # ChEMBL is still read, so the measured columns are filled.
+        row = result[result["drug_chembl_id"] == "CHEMBL700"].iloc[0]
+        assert row["barrier_kp_uu"] == pytest.approx(0.8)
+
+    def test_a_missing_label_file_is_a_warning_not_a_failure(
+        self, tmp_path: Path, caplog
+    ) -> None:
+        with caplog.at_level(logging.WARNING):
+            result = self._load(
+                tmp_path,
+                unichem_mapping=self._unichem(tmp_path),
+                barrier_labels=tmp_path / "absent" / "B3DB_classification.tsv",
+            )
+        assert result["barrier_label"].isna().all()
+        assert any("barrier label" in r.message.lower() for r in caplog.records)
+
+    def test_the_declared_dtypes_survive_a_parquet_round_trip(
+        self, tmp_path: Path
+    ) -> None:
+        """Including a column no drug in the table has a value for.
+
+        An all-empty object column is written as a null-typed Parquet column
+        and does not come back the dtype it went in as, which is why the
+        numeric columns are cast rather than left as the annotation built
+        them.
+        """
+        from repogen.data.drug_barrier import BARRIER_DTYPES
+
+        result = self._load(
+            tmp_path,
+            unichem_mapping=self._unichem(tmp_path),
+            barrier_labels=self._b3db(tmp_path),
+        )
+        # No drug in the fixture has a total ratio, so that column is empty.
+        assert result["barrier_total_ratio"].isna().all()
+
+        path = tmp_path / "round_trip.parquet"
+        result.to_parquet(path, index=False)
+        back = pd.read_parquet(path)
+
+        for column, dtype in BARRIER_DTYPES.items():
+            if dtype == "Int64":
+                assert str(back[column].dtype) == "Int64", column
+            elif dtype is float:
+                assert str(back[column].dtype) == "float64", column
+        assert back["barrier_kp_uu"].iloc[0] == pytest.approx(
+            result["barrier_kp_uu"].iloc[0]
+        )

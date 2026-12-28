@@ -142,6 +142,50 @@ class DrugTargetRecordRow(BaseModel):
     target_route: Optional[str] = None
     mechanism_action: Optional[str] = None
     mechanism_direction: Optional[str] = None
+    # Blood-brain barrier and efflux evidence, one field per quantity with its
+    # own provenance, never merged into a single barrier value (records 055 to
+    # 058, criterion A3). The names and their dtypes are
+    # repogen.data.drug_barrier.BARRIER_DTYPES; a test compares the two so
+    # neither list can gain a column the other lacks.
+    #
+    # The unbound brain-to-plasma ratio, the quantity that corresponds to
+    # target engagement, with the measurements it was reduced from.
+    barrier_kp_uu: Optional[float] = None
+    barrier_kp_uu_n: Optional[int] = None
+    barrier_kp_uu_type: Optional[str] = None
+    barrier_kp_uu_species: Optional[str] = None
+    barrier_kp_uu_n_species: Optional[int] = None
+    barrier_kp_uu_activity_id: Optional[str] = None
+    # The total ratio. A different quantity, orders of magnitude apart from the
+    # unbound one for a drug that is bound in either compartment.
+    barrier_total_ratio: Optional[float] = None
+    barrier_total_ratio_n: Optional[int] = None
+    barrier_total_ratio_type: Optional[str] = None
+    barrier_total_ratio_species: Optional[str] = None
+    barrier_total_ratio_n_species: Optional[int] = None
+    barrier_total_ratio_activity_id: Optional[str] = None
+    # The same total quantity on a log scale, from whichever source holds it.
+    barrier_logbb: Optional[float] = None
+    barrier_logbb_source: Optional[str] = None
+    # The curated penetration label and the group whose threshold produced it.
+    barrier_label: Optional[str] = None
+    barrier_label_group: Optional[str] = None
+    barrier_label_source: Optional[str] = None
+    # The calculated desirability score and how many of its six terms had an
+    # input. Deliberately outside the call hierarchy (record 057).
+    barrier_score: Optional[float] = None
+    barrier_score_terms: Optional[int] = None
+    # The efflux readout, which explains a drug whose other evidence says
+    # penetrant but which does not reach the brain (record 058).
+    efflux_ratio: Optional[float] = None
+    efflux_ratio_n: Optional[int] = None
+    efflux_ratio_type: Optional[str] = None
+    efflux_ratio_species: Optional[str] = None
+    efflux_ratio_activity_id: Optional[str] = None
+    # The resolved call and the evidence kind that produced it. Empty where no
+    # admitted evidence reaches a call, which is most drugs.
+    barrier_call: Optional[str] = None
+    barrier_call_source: Optional[str] = None
 
 
 DRUG_TARGET_REQUIRED: dict[str, type] = {
@@ -189,6 +233,37 @@ DRUG_TARGET_OPTIONAL: dict[str, type] = {
     "target_route": str,
     "mechanism_action": str,
     "mechanism_direction": str,
+    # Barrier and efflux evidence, also written after the schema is finalised
+    # (records 055 to 058). The counts are ``int`` here, as ``affinity_n`` is,
+    # because this list is what the bulk validator checks a column against;
+    # the dtype the column is actually built with is in
+    # repogen.data.drug_barrier.BARRIER_DTYPES, where it is nullable.
+    "barrier_kp_uu": float,
+    "barrier_kp_uu_n": int,
+    "barrier_kp_uu_type": str,
+    "barrier_kp_uu_species": str,
+    "barrier_kp_uu_n_species": int,
+    "barrier_kp_uu_activity_id": str,
+    "barrier_total_ratio": float,
+    "barrier_total_ratio_n": int,
+    "barrier_total_ratio_type": str,
+    "barrier_total_ratio_species": str,
+    "barrier_total_ratio_n_species": int,
+    "barrier_total_ratio_activity_id": str,
+    "barrier_logbb": float,
+    "barrier_logbb_source": str,
+    "barrier_label": str,
+    "barrier_label_group": str,
+    "barrier_label_source": str,
+    "barrier_score": float,
+    "barrier_score_terms": int,
+    "efflux_ratio": float,
+    "efflux_ratio_n": int,
+    "efflux_ratio_type": str,
+    "efflux_ratio_species": str,
+    "efflux_ratio_activity_id": str,
+    "barrier_call": str,
+    "barrier_call_source": str,
 }
 
 

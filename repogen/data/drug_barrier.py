@@ -791,39 +791,94 @@ def read_chembl_barrier(
     return out
 
 
+def load_chembl_barrier(sqlite_path, parent_molregno_of_cid: dict[str, int]):
+    """:func:`read_chembl_barrier` against a database on disk.
+
+    Opens its own connection, as
+    :func:`repogen.data.drug_affinity.load_affinity_measurements` does, rather
+    than borrowing the one the name index is built on: a failure here must not
+    be able to cost the loader its parent map, which would move results.
+    """
+    import sqlite3
+
+    conn = sqlite3.connect(str(sqlite_path))
+    try:
+        return read_chembl_barrier(conn, parent_molregno_of_cid)
+    finally:
+        conn.close()
+
+
 # --- Writing the columns onto the table -------------------------------------
 
 #: Every column the barrier step writes. One per quantity and its provenance,
 #: never one column per drug mixing kinds (criterion A3), plus the two derived
 #: columns that carry the hierarchy.
-BARRIER_COLUMNS: tuple[str, ...] = (
-    "barrier_kp_uu",
-    "barrier_kp_uu_n",
-    "barrier_kp_uu_type",
-    "barrier_kp_uu_species",
-    "barrier_kp_uu_n_species",
-    "barrier_kp_uu_activity_id",
-    "barrier_total_ratio",
-    "barrier_total_ratio_n",
-    "barrier_total_ratio_type",
-    "barrier_total_ratio_species",
-    "barrier_total_ratio_n_species",
-    "barrier_total_ratio_activity_id",
-    "barrier_logbb",
-    "barrier_logbb_source",
-    "barrier_label",
-    "barrier_label_group",
-    "barrier_label_source",
-    "barrier_score",
-    "barrier_score_terms",
-    "efflux_ratio",
-    "efflux_ratio_n",
-    "efflux_ratio_type",
-    "efflux_ratio_species",
-    "efflux_ratio_activity_id",
-    "barrier_call",
-    "barrier_call_source",
-)
+#:
+#: Every barrier column and the dtype the finished table carries it as.
+#:
+#: Only ``Int64``, ``float`` and ``str`` appear here, and the choice is a
+#: criterion rather than a preference. A plain ``int`` or ``bool`` column has
+#: to invent a value for a drug with no evidence, and 0 measurements or
+#: ``False`` would read as a measured fact; criterion A10 requires an absence
+#: to stay an absence with a reason, so every count is a nullable integer and
+#: everything textual is a string left empty.
+#:
+#: ``str`` columns are object-dtype in the finished table, which is what every
+#: other text column of the drug table already is; only the numeric ones are
+#: cast, because an all-empty object column of floats is written to Parquet as
+#: a null-typed column and comes back a different dtype than it went in as.
+BARRIER_DTYPES: dict[str, object] = {
+    "barrier_kp_uu": float,
+    "barrier_kp_uu_n": "Int64",
+    "barrier_kp_uu_type": str,
+    "barrier_kp_uu_species": str,
+    "barrier_kp_uu_n_species": "Int64",
+    "barrier_kp_uu_activity_id": str,
+    "barrier_total_ratio": float,
+    "barrier_total_ratio_n": "Int64",
+    "barrier_total_ratio_type": str,
+    "barrier_total_ratio_species": str,
+    "barrier_total_ratio_n_species": "Int64",
+    "barrier_total_ratio_activity_id": str,
+    "barrier_logbb": float,
+    "barrier_logbb_source": str,
+    "barrier_label": str,
+    "barrier_label_group": str,
+    "barrier_label_source": str,
+    "barrier_score": float,
+    "barrier_score_terms": "Int64",
+    "efflux_ratio": float,
+    "efflux_ratio_n": "Int64",
+    "efflux_ratio_type": str,
+    "efflux_ratio_species": str,
+    "efflux_ratio_activity_id": str,
+    "barrier_call": str,
+    "barrier_call_source": str,
+}
+
+#: The barrier column names, in the order the table carries them. Derived from
+#: :data:`BARRIER_DTYPES` rather than written twice, so a column cannot exist
+#: without a declared type.
+BARRIER_COLUMNS: tuple[str, ...] = tuple(BARRIER_DTYPES)
+
+
+def cast_barrier_columns(df):
+    """Give every barrier column present its declared dtype.
+
+    Called at the end of the annotation, and safe to call again: a column the
+    frame does not carry is skipped, and casting an already-cast column is a
+    no-op.
+    """
+    import pandas as pd
+
+    for column, dtype in BARRIER_DTYPES.items():
+        if column not in df.columns:
+            continue
+        if dtype == "Int64":
+            df[column] = pd.to_numeric(df[column], errors="coerce").astype("Int64")
+        elif dtype is float:
+            df[column] = pd.to_numeric(df[column], errors="coerce").astype(float)
+    return df
 
 
 def annotate_with_barrier(
@@ -837,12 +892,19 @@ def annotate_with_barrier(
     before it, so it cannot change which row survives. The values are per drug,
     so every row of a drug carries the same ones.
 
-    The curated label is matched on ``drug_pubchem_cid``, which the UniChem
-    enrichment fills earlier in the loader. Without that column, or without the
-    curated file, the label columns stay empty and everything else is
-    unaffected; that is the same behaviour the loader already has when the
-    UniChem mapping is absent, and the resource check reports it so the loss of
-    coverage is not silent.
+    The curated label is matched on ``drug_pubchem_cid``, and that column is
+    what fixes where this step runs. ``_enrich_pubchem_cid`` fills it in
+    :func:`repogen.data.drug_loader.load_drug_targets` after
+    :func:`~repogen.data.drug_loader.merge_sources` has returned, so this
+    annotation runs there too, after the UniChem enrichment. Called inside
+    ``merge_sources`` instead, next to the identity annotation, it would run
+    before the column exists and match no label at all, while every other
+    column filled normally and every check passed.
+
+    Without that column, or without the curated file, the label columns stay
+    empty and everything else is unaffected; that is the same behaviour the
+    loader already has when the UniChem mapping is absent, and the resource
+    check reports it so the loss of coverage is not silent.
 
     Columns are built whole rather than assigned in place, because a drug with
     nothing recorded for a field needs an empty value and writing one into a
@@ -964,6 +1026,8 @@ def annotate_with_barrier(
     df["barrier_call_source"] = pd.Series(
         [c.source for c in resolved], index=df.index, dtype="object"
     )
+
+    df = cast_barrier_columns(df)
 
     n_drugs = df["drug_chembl_id"].nunique()
     by_source: dict[str, int] = {}

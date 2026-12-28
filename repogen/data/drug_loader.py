@@ -36,6 +36,12 @@ from repogen.data.drug_affinity import (
     load_affinity_measurements,
     measurements_frame,
 )
+from repogen.data.drug_barrier import (
+    BARRIER_DTYPES,
+    annotate_with_barrier,
+    load_chembl_barrier,
+    read_b3db,
+)
 from repogen.data.gene_id_converter import GeneIDConverter
 from repogen.data.schemas import validate_dataframe
 from repogen.utils.constants import (
@@ -227,6 +233,79 @@ def _enrich_pubchem_cid(
     return df
 
 
+def _annotate_barrier(
+    df: pd.DataFrame,
+    chembl_sqlite: Optional[Path],
+    chembl_name_index: Optional[ChemblNameIndex],
+    barrier_labels: Optional[Path],
+) -> pd.DataFrame:
+    """Write the barrier and efflux columns onto the finished table.
+
+    Every column is created whatever is available to read, so the table has
+    one shape: a run without ChEMBL, or without the curated file, carries the
+    columns empty rather than not carrying them. Criterion A10 asks that an
+    absence have a reason, and a column that is sometimes missing entirely
+    gives a consumer no way to tell "no evidence" from "this run did not
+    look".
+
+    The ChEMBL read is scoped to the drugs the table actually holds. The
+    parent map covers every molecule the index was built over, six figures of
+    them, and almost all of those have enough calculated properties for a
+    score, so reading them all would build a dictionary tens of times larger
+    than the table can use.
+    """
+    if df is None or df.empty or "drug_chembl_id" not in df.columns:
+        return df
+
+    chembl_barrier: dict = {}
+    if chembl_sqlite is not None and chembl_name_index is not None:
+        in_table = set(df["drug_chembl_id"].dropna().astype(str).unique())
+        parents = {
+            cid: molregno
+            for cid, molregno in chembl_name_index.parent_of_cid.items()
+            if molregno is not None and cid in in_table
+        }
+        logger.info(
+            "Barrier evidence: reading ChEMBL for %d of the table's %d drugs "
+            "(%d have no molecule hierarchy entry)",
+            len(parents), len(in_table), len(in_table) - len(parents),
+        )
+        try:
+            chembl_barrier = load_chembl_barrier(chembl_sqlite, parents)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(
+                "Failed to read barrier evidence from ChEMBL (%s); the "
+                "measured and calculated barrier columns will be empty",
+                exc,
+            )
+            chembl_barrier = {}
+
+    b3db: dict = {}
+    if barrier_labels is not None:
+        label_path = Path(barrier_labels)
+        if label_path.exists():
+            try:
+                b3db = read_b3db(label_path)
+                logger.info(
+                    "Barrier labels: %d molecules read from %s",
+                    len(b3db), label_path.name,
+                )
+            except Exception as exc:  # pragma: no cover - defensive
+                logger.warning(
+                    "Failed to read the curated barrier labels (%s); the "
+                    "label columns will be empty", exc,
+                )
+                b3db = {}
+        else:
+            logger.warning(
+                "Curated barrier label file not found (%s); "
+                "barrier_label will remain empty",
+                label_path,
+            )
+
+    return annotate_with_barrier(df, chembl_barrier, b3db)
+
+
 # ---------------------------------------------------------------------------
 # Main entry point
 # ---------------------------------------------------------------------------
@@ -243,6 +322,7 @@ def load_drug_targets(
     target_type_filter: list[str] | None = None,
     chembl_scope: str = "mechanism_only",
     unichem_mapping: Optional[Path] = None,
+    barrier_labels: Optional[Path] = None,
     parent_salt_unification: bool = True,
     *,
     expression_sources: Optional[list[str]] = None,
@@ -267,6 +347,11 @@ def load_drug_targets(
             ``"mechanism_or_affinity"``.
         unichem_mapping: Path to UniChem src1->src22 (ChEMBL->PubChem CID)
             mapping file.  If provided, populates ``drug_pubchem_cid``.
+        barrier_labels: Path to the pinned B3DB classification file.  The
+            barrier columns are written whatever this is: ChEMBL supplies the
+            measured ratios and the calculated score, and this file supplies
+            only the curated label, which is matched on ``drug_pubchem_cid``
+            and so needs *unichem_mapping* as well to reach anything.
         parent_salt_unification: When ``True`` (default) and ChEMBL is
             in ``sources``, child / salt CIDs are collapsed onto their
             parent CID before drug-gene dedup. See.
@@ -454,6 +539,22 @@ def load_drug_targets(
                 "drug_pubchem_cid will remain empty",
                 uc_path,
             )
+
+    # What is known about each drug's brain delivery, by quantity and source
+    # (records 055 to 058). After the UniChem enrichment, not inside
+    # merge_sources beside the identity annotation, because the curated label
+    # is matched on drug_pubchem_cid and that column is filled here: run any
+    # earlier and every measured column would fill while the label matched
+    # nothing, with no error anywhere to say so.
+    #
+    # Additive only. Nothing in the pipeline reads these columns, and no
+    # existing column is touched, so no result moves (criterion A11).
+    result = _annotate_barrier(
+        result,
+        chembl_sqlite=chembl_sqlite if "chembl" in sources else None,
+        chembl_name_index=chembl_name_index,
+        barrier_labels=barrier_labels,
+    )
 
     errors = validate_dataframe(result, "DrugTargetRecord")
     if errors:
@@ -3640,6 +3741,14 @@ def _finalize_schema(df: pd.DataFrame) -> pd.DataFrame:
         "source_pmids": object,
     }
 
+    # The barrier columns, taken from the one place their types are declared
+    # so the canonical schema cannot drift from what the annotation writes
+    # (criterion A12). They are filled later, in load_drug_targets, because
+    # the curated label needs drug_pubchem_cid; declared here so a table that
+    # never reached that step still carries them, empty, and so their order in
+    # the table is the schema's rather than the order they were appended in.
+    schema_cols.update(BARRIER_DTYPES)
+
     for col, dtype in schema_cols.items():
         if col not in df.columns:
             if dtype == "Int64":
@@ -3774,6 +3883,14 @@ if __name__ == "__main__":
         help="UniChem src1src22.txt.gz (ChEMBL->PubChem CID mapping)",
     )
     parser.add_argument(
+        "--barrier-labels", type=Path, default=None,
+        help=(
+            "Pinned B3DB classification TSV, for the curated blood-brain "
+            "barrier label. Matched on PubChem CID, so it needs "
+            "--unichem-mapping to reach anything"
+        ),
+    )
+    parser.add_argument(
         "--parent-salt-unification",
         dest="parent_salt_unification",
         action="store_true",
@@ -3854,6 +3971,7 @@ if __name__ == "__main__":
         max_phase_filter=args.max_phase,
         chembl_scope=args.chembl_scope,
         unichem_mapping=args.unichem_mapping,
+        barrier_labels=args.barrier_labels,
         parent_salt_unification=args.parent_salt_unification,
         expression_sources=expression_sources,
         creeds_path=args.creeds_path,
