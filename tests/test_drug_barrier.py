@@ -567,7 +567,9 @@ class TestAnnotatingTheTable:
         assert row["barrier_kp_uu_n"] == 3
         assert row["barrier_kp_uu_type"] == "K(p,uu,brain)"
         assert row["barrier_kp_uu_species"] == "rat"
-        assert row["barrier_kp_uu_activity_id"] == 777
+        # Text, not ChEMBL's integer: the column is declared str, and a
+        # column of integers declared str comes back from Parquet a number.
+        assert row["barrier_kp_uu_activity_id"] == "777"
 
     def test_a_drug_with_nothing_recorded_gets_empty_values(self) -> None:
         out = self._annotate()

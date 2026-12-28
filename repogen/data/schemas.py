@@ -182,8 +182,10 @@ class DrugTargetRecordRow(BaseModel):
     efflux_ratio_type: Optional[str] = None
     efflux_ratio_species: Optional[str] = None
     efflux_ratio_activity_id: Optional[str] = None
-    # The resolved call and the evidence kind that produced it. Empty where no
-    # admitted evidence reaches a call, which is most drugs.
+    # The resolved call and the evidence kind that produced it. Where no
+    # admitted evidence reaches a call, which is most drugs, the call is the
+    # string "unknown" and the source is empty; "unknown" means nothing was
+    # found and never that the drug is restricted.
     barrier_call: Optional[str] = None
     barrier_call_source: Optional[str] = None
 

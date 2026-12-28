@@ -4089,6 +4089,21 @@ class TestBarrierWiring:
                 assert str(back[column].dtype) == "Int64", column
             elif dtype is float:
                 assert str(back[column].dtype) == "float64", column
+            else:
+                # A text column of ChEMBL's integer activity identifiers would
+                # come back a number, so every non-null value must be a string
+                # on both sides of the round trip.
+                for frame, side in ((result, "before"), (back, "after")):
+                    for value in frame[column].dropna():
+                        assert isinstance(value, str), (
+                            f"{column} holds {type(value).__name__} {side} the "
+                            "round trip, and is declared str"
+                        )
         assert back["barrier_kp_uu"].iloc[0] == pytest.approx(
             result["barrier_kp_uu"].iloc[0]
         )
+        # The activity identifier is the case that motivates the cast.
+        row = result[result["drug_chembl_id"] == "CHEMBL700"].iloc[0]
+        assert row["barrier_kp_uu_activity_id"] == "3"
+        back_row = back[back["drug_chembl_id"] == "CHEMBL700"].iloc[0]
+        assert back_row["barrier_kp_uu_activity_id"] == "3"

@@ -441,8 +441,9 @@ from a measured unbound ratio and the other from a curated label.
 
 The calculated score is **deliberately outside that order**. It exists for
 every drug with enough properties, so including it would have given almost
-every drug a call, and it was the worst performer of the four on this
-project's control set. An analysis can use it, but only by asking for it.
+every drug a call, and on this project's control drugs it placed four of
+thirteen on the wrong side with no matched pair correct on both sides. An
+analysis can use it, but only by asking for it.
 
 `efflux_ratio` is there to explain a wrong call rather than to make one. A
 drug whose physicochemistry says penetrant but which does not reach the brain
@@ -450,11 +451,16 @@ is usually a transporter substrate, and that shows up here while the other
 columns give no hint of it.
 
 **What these columns are worth.** Every evidence kind here failed this
-project's matched-pair control at least once: the unbound ratio made one wrong
-call, the curated label three and the score four. Only the unbound ratio
-placed both sides of the antihistamine pair correctly, and it exists for a
-small minority of drugs. An empty `barrier_call` is the common case and means
-no admitted evidence reached a call, not that the drug is restricted.
+project's matched-pair control, but not equally. The unbound ratio got every
+control drug it classified right and placed both sides of the antihistamine
+pair correctly; the measured-ratio kind's one wrong call came from a total
+ratio, the curated label got three of the ten it classifies wrong, and the
+score four of thirteen. So the one kind that has never been wrong here is also
+the one that exists for the fewest drugs.
+
+`barrier_call` is `unknown` for most drugs, with `barrier_call_source` empty.
+That means no admitted evidence reached a call, not that the drug is
+restricted, and the two must not be read the same way.
 
 Nothing in RepoGen weights, ranks or filters by any of these columns. They are
 reported for a reader to use with the provenance in front of them.

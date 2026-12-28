@@ -13,11 +13,14 @@ produced it. The computed score is written and exported but is deliberately
 excluded from that order, so an analysis can use it only by reaching for it.
 
 What this data is worth is recorded honestly rather than implied. Every
-evidence kind here failed the audit's matched-pair control: the unbound ratio
-made one wrong call, the curated label three, and the score four. Only the
-unbound ratio placed both sides of the antihistamine pair correctly, and it
-exists for a small minority of drugs. ``barrier_call_source`` is what keeps
-that visible to whoever uses the table.
+evidence kind here failed the audit's matched-pair control, and the failures
+were not spread evenly. The unbound ratio got every drug it classified right;
+the measured-ratio kind's one wrong call came from a total ratio, the curated
+label made three of the ten it classified, and the score four of thirteen with
+no pair correct on both sides (records 055 to 057). So the unbound ratio is
+the only kind here that has never been wrong on a control drug, and it is also
+the one that exists for the fewest drugs. ``barrier_call_source`` is what keeps
+that distinction visible to whoever uses the table.
 
 Nothing in RepoGen weights by any of these columns.
 """
@@ -878,6 +881,19 @@ def cast_barrier_columns(df):
             df[column] = pd.to_numeric(df[column], errors="coerce").astype("Int64")
         elif dtype is float:
             df[column] = pd.to_numeric(df[column], errors="coerce").astype(float)
+        else:
+            # The activity identifiers arrive as ChEMBL's integers, and a
+            # column of integers declared str is a column that comes back from
+            # Parquet as a number. They are provenance, never arithmetic, and
+            # the affinity fields record their own identifiers as text, so they
+            # are written as text here too. An absent value stays absent rather
+            # than becoming the string "None".
+            values = df[column]
+            df[column] = values.where(
+                values.isna(), values.astype(object).map(
+                    lambda v: v if isinstance(v, str) else str(v)
+                )
+            ).astype(object)
     return df
 
 

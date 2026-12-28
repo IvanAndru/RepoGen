@@ -189,9 +189,10 @@ All notable changes to RepoGen are recorded here. The format follows
   equally reliable and a call without its source cannot be weighed. The
   calculated score is excluded from that resolution: it exists for nearly
   every drug, so including it would have given nearly every drug a call, and
-  it was the least accurate of the four kinds on this project's control
-  drugs. The efflux readout is there to explain a drug whose other evidence
-  says penetrant but which does not reach the brain.
+  on this project's control drugs it placed four of thirteen on the wrong side
+  with no matched pair correct on both sides. The efflux readout is there to
+  explain a drug whose other evidence says penetrant but which does not reach
+  the brain.
 
   Nothing in RepoGen weights, ranks or filters by any of these columns, and
   no existing column changes. `docs/data_requirements.md` section 5.11 is the

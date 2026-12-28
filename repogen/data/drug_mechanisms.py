@@ -274,6 +274,22 @@ def mechanism_rows_missing_from(table: pd.DataFrame, pairs: pd.DataFrame) -> pd.
     extra["affinity_n"] = 0
     routes = extra[list(NEW_COLUMNS)].reset_index(drop=True)
     out = _finalize_schema(extra.drop(columns=list(NEW_COLUMNS)).reset_index(drop=True))
+    # The barrier columns are part of the canonical schema, so _finalize_schema
+    # creates them here too, but nothing fills them for these rows: the barrier
+    # annotation runs on the drug table in load_drug_targets and this table is
+    # built afterwards by the command line, without the PubChem enrichment the
+    # curated label needs. Twenty-six empty columns would read as "no evidence
+    # for this drug" when the same drug may carry evidence in the drug table,
+    # which is the defect record 054 removed for the identity fields. A column
+    # this table does not have says what is true: this table does not carry
+    # barrier evidence (criterion A10).
+    #
+    # Branch C concatenates these rows onto the drug table on the columns the
+    # two share, so the barrier cells of a routes row are empty there whichever
+    # way this goes. Nothing reads them.
+    from repogen.data.drug_barrier import BARRIER_COLUMNS
+
+    out = out.drop(columns=[c for c in BARRIER_COLUMNS if c in out.columns])
     out = pd.concat([out, routes], axis=1)
     logger.info(
         "Curated mechanism pairs missing from the drug table: %d (%s)",
