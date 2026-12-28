@@ -24,6 +24,7 @@ from repogen.analysis.magma_pathway import (
     run_magma_geneset_analysis,
 )
 from repogen.config.schema import DrugEnrichmentConfig
+from repogen.data.drug_barrier import BARRIER_COLUMNS
 from repogen.utils.io import ensure_directory
 from repogen.utils.logging import setup_logging
 
@@ -770,6 +771,16 @@ def assemble_drug_results(
         "drug_name", "drug_inchikey", "drug_pubchem_cid", "drug_smiles",
         "max_phase", "molecule_type", "is_withdrawn",
     ]
+    # Barrier and efflux evidence (records 055 to 058). Every row of a drug
+    # carries the same value, because the annotation is per drug, so "first"
+    # over the group is the value itself and not a choice between candidates.
+    # The aggregation is keyed on drug_chembl_id, which the groupby makes
+    # unique before the merge, so none of this can add a row.
+    #
+    # Reported, never scored (criterion D4). Nothing downstream weights by any
+    # of these columns; they are here so the enrichment table can be read
+    # alongside what is known about brain delivery instead of beside it.
+    scalar_cols += list(BARRIER_COLUMNS)
     scalar_agg = {}
     for col in scalar_cols:
         if col in dt.columns:

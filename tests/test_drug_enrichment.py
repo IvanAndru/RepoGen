@@ -2164,3 +2164,69 @@ class TestIntegrationRealMagma:
             study_name="integration_test",
         )
         assert len(results) > 0
+
+
+class TestBarrierColumnsInTheExport:
+    """Branch A's table carries the barrier evidence, reported and not scored.
+
+    The aggregation is keyed on ``drug_chembl_id``, which is not unique in the
+    drug table: a drug has one row per target gene. The groupby makes the key
+    unique before the merge, and that is what the row-count check below is
+    for, because merging on a key with duplicates on both sides silently adds
+    rows (records 055 to 058, criterion A11).
+    """
+
+    def test_the_columns_arrive_and_no_row_is_added(
+        self,
+        gene_results_df: pd.DataFrame,
+        drug_targets_df: pd.DataFrame,
+        sample_gsa_out: Path,
+    ) -> None:
+        from repogen.data.drug_barrier import BARRIER_COLUMNS
+
+        magma_results = parse_magma_drug_results(sample_gsa_out)
+        sets, _ = build_drug_gene_sets(drug_targets_df, gene_results_df)
+
+        targets = drug_targets_df.copy()
+        first_drug = str(targets["drug_chembl_id"].iloc[0])
+        for column in BARRIER_COLUMNS:
+            targets[column] = pd.NA
+        # Every row of the drug carries the same value, as the annotation
+        # writes it, so "first" over the group is that value.
+        is_first = targets["drug_chembl_id"].astype(str) == first_drug
+        targets.loc[is_first, "barrier_call"] = "penetrant"
+        targets.loc[is_first, "barrier_call_source"] = "unbound_ratio"
+        targets.loc[is_first, "barrier_kp_uu"] = 0.8
+
+        without = assemble_drug_results(
+            magma_results, drug_targets_df, gene_results_df, sets,
+        )
+        result = assemble_drug_results(
+            magma_results, targets, gene_results_df, sets,
+        )
+
+        assert len(result) == len(without), (
+            "the barrier aggregation changed the row count of Branch A's table"
+        )
+        for column in BARRIER_COLUMNS:
+            assert column in result.columns, f"{column} missing from the export"
+
+        if first_drug in set(result["drug_chembl_id"]):
+            row = result[result["drug_chembl_id"] == first_drug].iloc[0]
+            assert row["barrier_call"] == "penetrant"
+            assert row["barrier_kp_uu"] == pytest.approx(0.8)
+
+    def test_a_table_without_the_columns_still_assembles(
+        self,
+        gene_results_df: pd.DataFrame,
+        drug_targets_df: pd.DataFrame,
+        sample_gsa_out: Path,
+    ) -> None:
+        """A drug table from before the branch must not break the export."""
+        magma_results = parse_magma_drug_results(sample_gsa_out)
+        sets, _ = build_drug_gene_sets(drug_targets_df, gene_results_df)
+        result = assemble_drug_results(
+            magma_results, drug_targets_df, gene_results_df, sets,
+        )
+        assert len(result) > 0
+        assert "barrier_call" not in result.columns
