@@ -400,10 +400,12 @@ separately and excluded from every headline summary, and group D is not read
 at all.
 
 **The label is not a measurement, and it disagrees with measured values.** Of
-the control drugs this project scores against, it places two of ten on the
-wrong side, both of them drugs whose brain entry is limited by efflux rather
-than by physicochemistry. A measured unbound brain-to-plasma ratio is the
-quantity to prefer wherever a drug has one.
+the control drugs this project scores against, it places three of the ten it
+classifies on the wrong side. Two of those are drugs whose brain entry is
+limited by efflux rather than by physicochemistry, which the label has no way
+of seeing; the third is the opposite error, a penetrant drug labelled
+restricted. A measured unbound brain-to-plasma ratio is the quantity to
+prefer wherever a drug has one.
 
 ### 5.11 Reading the barrier columns
 
