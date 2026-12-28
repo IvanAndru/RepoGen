@@ -318,6 +318,7 @@ def resolve_call(
     logbb: Optional[float] = None,
     label: Optional[str] = None,
     label_group: Optional[str] = None,
+    logbb_source: Optional[str] = None,
 ) -> BarrierCall:
     """The first kind that has a value for this drug, in the fixed order.
 
@@ -340,6 +341,23 @@ def resolve_call(
     the most reliable kind was measured, and would make
     ``barrier_call_source`` say ``curated_label`` for a drug that has a
     measured unbound ratio.
+
+    ``logbb_source`` is what keeps the source column honest, and it is not
+    cosmetic. Record 055 defines the column as the tier, and emphasises the
+    word "is" where it does so: the name is the tier, and a user who trusts
+    only measured unbound data filters to
+    ``barrier_call_source == 'unbound_ratio'``. A logBB can come from two
+    places, ChEMBL's own measurement or the curated file's literature value
+    against a threshold, and the same record separates them on exactly that
+    ground. So a logBB from the curated file is reported as ``curated_label``,
+    the tier whose control performance was measured on those very entries in
+    record 056, and only a logBB from ChEMBL counts as a measured ratio. The
+    call itself does not change either way, because the curated labels of
+    groups A and B are themselves derived from logBB against the same
+    threshold; what changes is whether a reader filtering for measured data
+    gets handed a curated one. Written as ``total_ratio`` for both, as the
+    first implementation did, that is 329 drugs of 3,194 calls on the shipped
+    configuration.
     """
     if unbound_ratio is not None:
         return BarrierCall(call_from_unbound(unbound_ratio), "unbound_ratio")
@@ -347,7 +365,8 @@ def resolve_call(
     if total_ratio is not None:
         return BarrierCall(call_from_total_ratio(total_ratio), "total_ratio")
     if logbb is not None:
-        return BarrierCall(call_from_logbb(logbb), "total_ratio")
+        tier = "curated_label" if logbb_source == "b3db" else "total_ratio"
+        return BarrierCall(call_from_logbb(logbb), tier)
 
     from_label = call_from_label(label, label_group)
     if from_label != UNKNOWN:
@@ -455,6 +474,7 @@ class DrugBarrier:
             logbb=self.logbb,
             label=self.label,
             label_group=self.label_group,
+            logbb_source=self.logbb_source,
         )
 
 
@@ -1045,6 +1065,10 @@ def annotate_with_barrier(
             logbb=_logbb(record, label),
             label=label.label if label is not None else None,
             label_group=label.group if label is not None else None,
+            # From the same helper the column is written from, so the tier a
+            # call reports and the source the logBB column reports cannot
+            # disagree.
+            logbb_source=_logbb_source(record, label),
         )
 
     resolved = [_call(record, label) for record, label in zip(records, labels)]

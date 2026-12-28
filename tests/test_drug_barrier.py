@@ -714,3 +714,59 @@ class TestTheThreeStatesOfACall:
         # structural reason it cannot leak into a call.
         import inspect
         assert "score" not in inspect.signature(resolve_call).parameters
+
+
+class TestTheSourceIsTheTier:
+    """``barrier_call_source`` is the reliability tier, not the quantity name.
+
+    Record 055 says the name is the tier, emphasising the word "is": a user
+    who trusts only measured unbound data filters to ``barrier_call_source ==
+    'unbound_ratio'``. A logBB has two possible origins, ChEMBL's measurement
+    and the curated file's literature value against a threshold, and the same
+    record separates them on that ground. Reporting a curated value under a
+    measured tier was 329 drugs of 3,194 calls on the shipped configuration.
+    """
+
+    def test_a_chembl_logbb_is_a_measured_ratio(self) -> None:
+        call = resolve_call(logbb=0.5, logbb_source="chembl")
+        assert call.source == "total_ratio"
+
+    def test_a_curated_logbb_is_not(self) -> None:
+        call = resolve_call(logbb=0.5, logbb_source="b3db")
+        assert call.source == "curated_label", (
+            "a logBB read from the curated file is a literature value against "
+            "a threshold, and a reader filtering for measured ratios must not "
+            "be handed it"
+        )
+
+    def test_the_call_itself_is_the_same_either_way(self) -> None:
+        """Only the tier moves, because the threshold is the same one."""
+        for logbb, expected in ((0.5, PENETRANT), (-2.0, RESTRICTED)):
+            from_chembl = resolve_call(logbb=logbb, logbb_source="chembl")
+            from_b3db = resolve_call(logbb=logbb, logbb_source="b3db")
+            assert from_chembl.call == from_b3db.call == expected
+
+    def test_a_measured_total_ratio_still_outranks_a_curated_logbb(self) -> None:
+        call = resolve_call(total_ratio=0.5, logbb=-3.0, logbb_source="b3db")
+        assert call.source == "total_ratio"
+
+    def test_the_tier_agrees_with_the_logbb_source_column(self) -> None:
+        """The table's two columns must not contradict each other."""
+        import pandas as pd
+
+        from repogen.data.drug_barrier import (
+            B3dbEntry, DrugBarrier, annotate_with_barrier,
+        )
+
+        frame = pd.DataFrame({
+            "drug_chembl_id": ["CHEMBL1", "CHEMBL2"],
+            "drug_pubchem_cid": ["111", "222"],
+        })
+        chembl = {"CHEMBL1": DrugBarrier(logbb_chembl=0.5)}
+        curated = {"222": B3dbEntry(label="BBB+", group="A", logbb=0.5)}
+        out = annotate_with_barrier(frame, chembl, curated)
+        by_drug = out.set_index("drug_chembl_id")
+        assert by_drug.loc["CHEMBL1", "barrier_logbb_source"] == "chembl"
+        assert by_drug.loc["CHEMBL1", "barrier_call_source"] == "total_ratio"
+        assert by_drug.loc["CHEMBL2", "barrier_logbb_source"] == "b3db"
+        assert by_drug.loc["CHEMBL2", "barrier_call_source"] == "curated_label"
