@@ -173,6 +173,31 @@ All notable changes to RepoGen are recorded here. The format follows
   `docs/data_requirements.md` section 5.10 records what the file is matched on
   and how far its labels can be trusted.
 
+- Twenty-six columns in the drug table, and in Branch A's enrichment table,
+  record what is known about each drug's brain delivery. There is one group
+  of columns per quantity, never one barrier value: an unbound
+  brain-to-plasma ratio, a total ratio, the same total quantity on a log
+  scale, the curated label, the calculated desirability score and a
+  P-glycoprotein efflux readout. Each measured group carries the number of
+  measurements behind its value, the standard type as recorded, the assay
+  organism, how many organisms were pooled and the activity the value came
+  from. Only exact measurements are admitted, as for the affinity fields; a
+  bound is not a measurement.
+
+  `barrier_call` carries a single resolved call and `barrier_call_source`
+  names the kind of evidence that produced it, because the kinds are not
+  equally reliable and a call without its source cannot be weighed. The
+  calculated score is excluded from that resolution: it exists for nearly
+  every drug, so including it would have given nearly every drug a call, and
+  it was the least accurate of the four kinds on this project's control
+  drugs. The efflux readout is there to explain a drug whose other evidence
+  says penetrant but which does not reach the brain.
+
+  Nothing in RepoGen weights, ranks or filters by any of these columns, and
+  no existing column changes. `docs/data_requirements.md` section 5.11 is the
+  guidance for reading them, including which kinds placed the control drugs
+  wrongly and how often.
+
 - Nine columns in the drug table say where each affinity came from and why
   one is absent: `affinity_source`, `affinity_record_id`,
   `affinity_assay_id`, `affinity_assay_type` and `affinity_relation` name

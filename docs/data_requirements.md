@@ -405,6 +405,58 @@ wrong side, both of them drugs whose brain entry is limited by efflux rather
 than by physicochemistry. A measured unbound brain-to-plasma ratio is the
 quantity to prefer wherever a drug has one.
 
+### 5.11 Reading the barrier columns
+
+The drug-target table and Branch A's enrichment table carry the barrier
+evidence in groups, one group per quantity, because these quantities are not
+interchangeable. An unbound brain-to-plasma ratio and a total ratio differ by
+orders of magnitude for a drug that is heavily bound in either compartment,
+and the two must never be compared with each other or pooled into one column.
+
+| columns | what they hold |
+| --- | --- |
+| `barrier_kp_uu*` | unbound brain-to-plasma ratio, the quantity that corresponds to target engagement |
+| `barrier_total_ratio*` | total brain-to-plasma ratio |
+| `barrier_logbb`, `barrier_logbb_source` | the total quantity on a log scale, from ChEMBL where it has one and the curated file otherwise |
+| `barrier_label*` | the curated penetration label and the group whose threshold produced it |
+| `barrier_score`, `barrier_score_terms` | the calculated desirability score and how many of its six terms had an input |
+| `efflux_ratio*` | P-glycoprotein efflux readout |
+| `barrier_call`, `barrier_call_source` | the resolved call and the kind of evidence that produced it |
+
+Each measured group carries its own provenance: `_n` the number of
+measurements reduced to the value, `_type` the standard type as recorded,
+`_species` the assay organism, `_n_species` how many organisms contributed,
+and `_activity_id` the row the value came from. Where `_n` is even the value
+is the mean of the two central measurements and `_activity_id` names the
+lower-valued of them. Where `_n_species` is greater than one the value pools
+organisms, which is worth knowing before quoting it.
+
+**Start from `barrier_call_source`, not from `barrier_call`.** The call is
+filled from the first kind of evidence the drug has, in the order unbound
+ratio, total ratio, curated label, and the kinds are not equally good. Two
+drugs both called penetrant are not equally well established if one was called
+from a measured unbound ratio and the other from a curated label.
+
+The calculated score is **deliberately outside that order**. It exists for
+every drug with enough properties, so including it would have given almost
+every drug a call, and it was the worst performer of the four on this
+project's control set. An analysis can use it, but only by asking for it.
+
+`efflux_ratio` is there to explain a wrong call rather than to make one. A
+drug whose physicochemistry says penetrant but which does not reach the brain
+is usually a transporter substrate, and that shows up here while the other
+columns give no hint of it.
+
+**What these columns are worth.** Every evidence kind here failed this
+project's matched-pair control at least once: the unbound ratio made one wrong
+call, the curated label three and the score four. Only the unbound ratio
+placed both sides of the antihistamine pair correctly, and it exists for a
+small minority of drugs. An empty `barrier_call` is the common case and means
+no admitted evidence reached a call, not that the drug is restricted.
+
+Nothing in RepoGen weights, ranks or filters by any of these columns. They are
+reported for a reader to use with the provenance in front of them.
+
 ## 6) Regenerate derived resources and re-check status
 
 If a derived file was generated before a code fix, delete it first so it is rebuilt cleanly:
