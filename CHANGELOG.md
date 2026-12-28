@@ -185,8 +185,14 @@ All notable changes to RepoGen are recorded here. The format follows
   bound is not a measurement.
 
   `barrier_call` carries a single resolved call and `barrier_call_source`
-  names the kind of evidence that produced it, because the kinds are not
-  equally reliable and a call without its source cannot be weighed. The
+  names the kind of evidence it came from, because the kinds are not equally
+  reliable and a call without its source cannot be weighed. The two are three
+  states rather than two: a call with a source is a decision, `unknown` with
+  an empty source means nothing admitted was found, and `unknown` with a
+  source means that kind was consulted and could not decide, which is what an
+  unbound ratio inside its indeterminate band does. The resolution stops at
+  that kind instead of falling through to a weaker one. No state ever means
+  the drug is restricted. The
   calculated score is excluded from that resolution: it exists for nearly
   every drug, so including it would have given nearly every drug a call, and
   on this project's control drugs it placed four of thirteen on the wrong side
