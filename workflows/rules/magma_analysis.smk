@@ -35,6 +35,7 @@ rule magma_gene:
             --config {params.config_path} \
             --output-dir {params.output_root} \
             --study-name {params.study_name} \
+            --threads {threads} \
             2>&1 | tee {log}
 
         # K2: move/rename MAGMA gene parsed parquet to canonical name
