@@ -166,5 +166,6 @@ rule negative_correlation:
             --drug-targets {input.drug_targets} \
             --config {params.config_path} \
             --output-dir {params.nc_dir} \
+            --threads {threads} \
             2>&1 | tee {log}
         """
