@@ -193,6 +193,23 @@ All notable changes to RepoGen are recorded here. The format follows
 
 ### Changed
 
+- The slowest steps run faster and give the same results.
+  - The ChEMBL mechanism and assay queries read their tables in an order that
+    does not rescan them for every molecule or target, and drug-gene
+    de-duplication loops over the repeated pairs only.
+  - `magma_gene` runs MAGMA one chromosome per process, as many at once as the
+    rule has threads, on the per-chromosome reference panel Branch C uses. It
+    returns to a single run when that is not possible.
+  - Mendelian randomisation builds the instruments of all genes on a
+    chromosome together and clumps them in C++ rather than with a PLINK
+    process per gene, and the correlation loop has a C++ version. Both need
+    `python -m repogen.native` once; without it the previous code runs.
+  - eQTL tables are kept as a Parquet copy in `.repogen_cache/` beside the
+    source file after the first full read. The copy is safe to delete.
+  - The Wilcoxon test, the correlation calibration and the ATC permutation
+    test work on arrays. Correlation, calibration and exact Wilcoxon values
+    can differ from earlier releases beyond the 12th significant digit.
+
 - `docs/data_requirements.md` no longer points at the PDSP database page,
   which stopped resolving. The copy in use is identified by its pinned
   checksum instead.
