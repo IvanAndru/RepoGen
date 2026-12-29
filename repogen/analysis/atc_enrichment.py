@@ -670,6 +670,44 @@ def run_wilcoxon_test(
 # ---------------------------------------------------------------------------
 
 
+class _ClassTStats:
+    """t-statistics of :func:`run_gls_regression` for many ATC classes at once.
+
+    Only the indicator column of the design changes between classes, so the
+    products with the precision matrix are formed once for the other columns
+    and each class then needs only sums over its own members.
+    """
+
+    def __init__(self, y: np.ndarray, n_genes: np.ndarray, set_corrs_inv: np.ndarray) -> None:
+        size = np.maximum(n_genes.astype(float), 1.0)
+        fixed = np.column_stack([np.ones(len(y)), size, np.log(size)])
+        self.precision = set_corrs_inv
+        self.dof = max(len(y) - 4, 1)
+        self.p_fixed, self.fixed_p = set_corrs_inv @ fixed, (fixed.T @ set_corrs_inv).T
+        self.p_y, self.y_p = set_corrs_inv @ y, y @ set_corrs_inv
+        self.ff, self.fy, self.yf = fixed.T @ self.p_fixed, fixed.T @ self.p_y, self.y_p @ fixed
+        self.yy = float(y @ self.p_y)
+
+    def __call__(self, members: np.ndarray) -> np.ndarray:
+        """One t-statistic per row of ``members``, the distinct drug indices of a class."""
+        # Sorted, so the same class gives the same bits whatever its order.
+        members = np.sort(members, axis=1)
+        tests, others = len(members), [0, 2, 3]
+        xx, xy, yx = np.empty((tests, 4, 4)), np.empty((tests, 4)), np.empty((tests, 4))
+        xx[:, 1, 1] = self.precision[members[:, :, None], members[:, None, :]].sum(axis=(1, 2))
+        xy[:, 1], yx[:, 1] = self.p_y[members].sum(axis=1), self.y_p[members].sum(axis=1)
+        xy[:, others], yx[:, others] = self.fy, self.yf
+        xx[:, 1, others] = self.p_fixed[members].sum(axis=1)
+        xx[:, others, 1] = self.fixed_p[members].sum(axis=1)
+        for i, row in enumerate(others):
+            xx[:, row, others] = self.ff[i]
+        w = np.linalg.inv(xx + np.eye(4) * 1e-12)
+        b = np.einsum("tij,tj->ti", w, xy)
+        rss = self.yy - np.einsum("ti,ti->t", b, xy + yx) + np.einsum("ti,tij,tj->t", b, xx, b)
+        se = np.sqrt(np.maximum(rss / self.dof * w[:, 1, 1], 0.0))
+        return np.divide(b[:, 1], se, out=np.zeros(tests), where=se > 0)
+
+
 def run_permutation_test(
     y: np.ndarray,
     atc_classes: dict[str, list[str]],
@@ -702,6 +740,7 @@ def run_permutation_test(
     rng = np.random.default_rng(seed)
     N = len(y)
     perm_results: dict[str, float] = {}
+    t_stats = _ClassTStats(y, n_genes, set_corrs_inv)
 
     for atc_code, drug_ids in atc_classes.items():
         class_indices = np.array([drug_id_to_idx[d] for d in drug_ids if d in drug_id_to_idx])
@@ -710,29 +749,24 @@ def run_permutation_test(
             perm_results[atc_code] = np.nan
             continue
 
-        real_indicator = np.zeros(N)
-        real_indicator[class_indices] = 1.0
-        obs = run_gls_regression(y, real_indicator, n_genes, set_corrs_inv, two_sided)
-        t_obs = obs["t_stat"]
+        t_obs = t_stats(np.unique(class_indices)[None, :])[0]
 
+        # n_genes is a per-drug property (annotation density) and stays fixed;
+        # only the class indicator is permuted.  This matches DRUGSETS' design
+        # where size covariates control for each drug's target count regardless
+        # of class assignment.
         count = 0
-        for _ in range(n_permutations):
-            perm_idx = rng.choice(N, size=k, replace=False)
-            perm_indicator = np.zeros(N)
-            perm_indicator[perm_idx] = 1.0
-            # n_genes is a per-drug property (annotation density) and stays fixed;
-            # only the class indicator is permuted.  This matches DRUGSETS' design
-            # where size covariates control for each drug's target count regardless
-            # of class assignment.
-            perm_res = run_gls_regression(y, perm_indicator, n_genes, set_corrs_inv, two_sided)
-            t_perm = perm_res["t_stat"]
-
+        batch = max(1, 5_000_000 // k**2)
+        for done in range(0, n_permutations, batch):
+            perm_idx = np.stack([
+                rng.choice(N, size=k, replace=False)
+                for _ in range(min(batch, n_permutations - done))
+            ])
+            t_perm = t_stats(perm_idx)
             if two_sided:
-                if abs(t_perm) >= abs(t_obs):
-                    count += 1
+                count += int((np.abs(t_perm) >= abs(t_obs)).sum())
             else:
-                if t_perm >= t_obs:
-                    count += 1
+                count += int((t_perm >= t_obs).sum())
 
         perm_results[atc_code] = (count + 1) / (n_permutations + 1)
 
