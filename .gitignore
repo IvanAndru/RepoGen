@@ -32,3 +32,6 @@ Thumbs.db
 
 # AI tools
 .claude/
+
+# Compiled kernels (python -m repogen.native)
+repogen/native/*.so
