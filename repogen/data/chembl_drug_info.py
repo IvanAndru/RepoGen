@@ -112,9 +112,12 @@ _Q_ACTIVITIES = """SELECT molregno, assay_id, action_type, standard_type, pchemb
 FROM activities
 WHERE data_validity_comment IS NULL AND {where}
 """
+# CROSS JOIN fixes the read order in SQLite, assays first; the rows are the same
+# as with JOIN. Left to choose, the planner starts from the targets and scans
+# all of assays for each one, because ChEMBL has no index on assays.tid.
 _Q_SINGLE_PROTEIN_ASSAYS = """SELECT a.assay_id, a.assay_type, cs.accession AS uniprot
 FROM assays a
-JOIN target_dictionary td ON td.tid = a.tid
+CROSS JOIN target_dictionary td ON td.tid = a.tid
 JOIN target_components tc ON tc.tid = td.tid
 JOIN component_sequences cs ON cs.component_id = tc.component_id
 WHERE td.target_type = 'SINGLE PROTEIN' AND td.organism = 'Homo sapiens'

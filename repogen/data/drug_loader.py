@@ -478,6 +478,10 @@ def load_drug_targets(
 # ChEMBL source (primary)
 # ---------------------------------------------------------------------------
 
+# drug_mechanism and target_dictionary are inner joins: the WHERE clause on td
+# drops molecules without a mechanism anyway, and an inner join lets SQLite
+# start from the few thousand mechanisms instead of scanning them once for
+# every molecule, as ChEMBL has no index on drug_mechanism.molregno.
 _CHEMBL_QUERY_MECHANISMS = """\
 SELECT
     md.molregno             AS _molregno,
@@ -498,8 +502,8 @@ SELECT
 FROM molecule_dictionary md
 JOIN molecule_hierarchy mh ON md.molregno = mh.molregno
 LEFT JOIN compound_structures cs ON mh.parent_molregno = cs.molregno
-LEFT JOIN drug_mechanism dm ON md.molregno = dm.molregno
-LEFT JOIN target_dictionary td ON dm.tid = td.tid
+JOIN drug_mechanism dm ON md.molregno = dm.molregno
+JOIN target_dictionary td ON dm.tid = td.tid
 LEFT JOIN target_components tc ON td.tid = tc.tid
 LEFT JOIN component_sequences cseq ON tc.component_id = cseq.component_id
 LEFT JOIN (
@@ -3534,12 +3538,13 @@ def _deduplicate_records(df: pd.DataFrame) -> pd.DataFrame:
         ordered = df.loc[duplicated].loc[order]
         df = pd.concat([df.loc[~duplicated], ordered], sort=False)
 
-    groups = []
-    for _, group in df.groupby(key_cols, sort=False):
-        if len(group) == 1:
-            groups.append(group.iloc[0])
-            continue
-
+    # A pair with one row has nothing to merge, and on a full ChEMBL load that
+    # is over 95% of the table, so only the repeated pairs go through the
+    # per-group loop. As groupby does, pairs with a missing key are dropped.
+    repeated = df.duplicated(subset=key_cols, keep=False)
+    single = ~repeated & df[key_cols].notna().all(axis=1)
+    merged_rows = []
+    for _, group in df.loc[repeated].groupby(key_cols, sort=False):
         group = group.sort_values("_richness", ascending=False, kind="stable")
         best = group.iloc[0].copy()
 
@@ -3579,9 +3584,14 @@ def _deduplicate_records(df: pd.DataFrame) -> pd.DataFrame:
                 if not non_null.empty:
                     best[col] = non_null.iloc[0]
 
-        groups.append(best)
+        merged_rows.append(best)
 
-    result = pd.DataFrame(groups).reset_index(drop=True)
+    # The upgrade above adds a confidence column to a table that has none.
+    columns = max([df.columns, *(row.index for row in merged_rows)], key=len)
+    rows = list(df.loc[single].itertuples(index=False, name=None))
+    rows.extend(tuple(row.reindex(columns)) if len(row) < len(columns) else tuple(row)
+                for row in merged_rows)
+    result = pd.DataFrame(rows, columns=columns)
     result = result.drop(columns=["_richness"], errors="ignore")
 
     # The table's row order is part of its determinism: it decides which of
