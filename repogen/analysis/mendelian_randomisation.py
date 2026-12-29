@@ -18,11 +18,15 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import scipy.special
 import scipy.stats
 from statsmodels.stats.multitest import multipletests
@@ -479,6 +483,78 @@ _METABRAIN_USECOLS = [
 ]
 
 
+def _eqtl_chunks(
+    path: Path, chunksize: int, genes: tuple[str, set[str]] | None = None, **read_csv_options,
+) -> Iterator[pd.DataFrame]:
+    """``pd.read_csv(path, sep="\\t", chunksize=...)``, keeping a Parquet copy.
+
+    The eQTL tables are large gzip files that every run reads twice, and
+    decompressing and parsing them is most of that time. The first full read
+    writes the parsed chunks to ``.repogen_cache/`` beside the file; later
+    reads take the same chunks, with the same values and dtypes, from there.
+    A copy made from a file of another size or date, or read with other
+    columns, dtypes or chunk size, is ignored and replaced. If it cannot be
+    written (a read-only directory, a full disk) the table is simply read as
+    before.
+
+    ``genes`` (column, values) says the caller needs only those genes: rows
+    of other genes may be left out.
+    """
+    cache = path.parent / ".repogen_cache" / f"{path.name}.parquet"
+    stat = path.stat()
+    header = pd.read_csv(path, sep="\t", nrows=0, **read_csv_options)
+    columns = ",".join(f"{name}={dtype}" for name, dtype in header.dtypes.items())
+    made_from = f"{stat.st_size}:{stat.st_mtime_ns}:{chunksize}:{columns}".encode()
+    try:
+        source = pq.ParquetFile(cache)
+        usable = (source.schema_arrow.metadata or {}).get(b"repogen_source") == made_from
+    except (OSError, pa.ArrowInvalid):
+        usable = False
+    if usable:
+        logger.info("Reading the Parquet copy of %s", path.name)
+        for group in range(source.num_row_groups):
+            table = source.read_row_group(group)
+            if genes is not None:
+                column, wanted = genes
+                table = table.filter(pc.is_in(table[column], pa.array(sorted(wanted), table.schema.field(column).type)))
+            yield table.to_pandas()
+        return
+
+    tmp = cache.with_suffix(f".tmp{os.getpid()}")
+    writer = None
+    keep = True
+    try:
+        for chunk in pd.read_csv(path, sep="\t", chunksize=chunksize, **read_csv_options):
+            if keep:
+                try:
+                    table = pa.Table.from_pandas(chunk, preserve_index=False)
+                    if writer is None:
+                        cache.parent.mkdir(exist_ok=True)
+                        schema = table.schema.with_metadata(
+                            {**(table.schema.metadata or {}), b"repogen_source": made_from}
+                        )
+                        writer = pq.ParquetWriter(tmp, schema, compression="zstd")
+                    writer.write_table(table.replace_schema_metadata(schema.metadata), row_group_size=chunksize)
+                except (OSError, pa.ArrowException, ValueError) as e:
+                    logger.warning("No Parquet copy of %s kept: %s", path.name, e)
+                    keep = False
+            yield chunk
+        if keep and writer is not None:
+            try:
+                writer.close()
+                os.replace(tmp, cache)
+                logger.info("Parquet copy of %s written to %s", path.name, cache)
+            except (OSError, pa.ArrowException) as e:
+                logger.warning("No Parquet copy of %s kept: %s", path.name, e)
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except (OSError, pa.ArrowException):
+                pass
+        tmp.unlink(missing_ok=True)
+
+
 def _get_peak_rss_mb() -> float:
     """Return peak RSS in MB (Linux only; returns 0.0 on other platforms)."""
     try:
@@ -600,9 +676,8 @@ def _load_eqtlgen_chunked(
         "Gene": "gene", "NrSamples": "n", "GeneChr": "gene_chr", "GenePos": "gene_pos",
     }
 
-    reader = pd.read_csv(
-        eqtl_path, sep="\t", usecols=_EQTLGEN_USECOLS,
-        dtype=_EQTLGEN_DTYPES, chunksize=chunksize,
+    reader = _eqtl_chunks(
+        eqtl_path, chunksize, usecols=_EQTLGEN_USECOLS, dtype=_EQTLGEN_DTYPES,
     )
 
     t0 = time.time()
@@ -936,9 +1011,8 @@ def _load_metabrain_chunked(
     total_rows_read = 0
     total_rows_retained = 0
 
-    reader = pd.read_csv(
-        normalized, sep="\t", dtype=dtypes, chunksize=chunksize,
-        usecols=lambda c: c in usecols,
+    reader = _eqtl_chunks(
+        normalized, chunksize, dtype=dtypes, usecols=lambda c: c in usecols,
     )
 
     t0 = time.time()
@@ -1121,9 +1195,9 @@ def _reload_eqtlgen_for_coloc(
     retained_chunks: list[pd.DataFrame] = []
     t0 = time.time()
 
-    reader = pd.read_csv(
-        eqtl_path, sep="\t", usecols=_EQTLGEN_USECOLS,
-        dtype=_EQTLGEN_DTYPES, chunksize=chunksize,
+    reader = _eqtl_chunks(
+        eqtl_path, chunksize, genes=("Gene", gene_set),
+        usecols=_EQTLGEN_USECOLS, dtype=_EQTLGEN_DTYPES,
     )
 
     for chunk in reader:
@@ -1196,9 +1270,9 @@ def _reload_metabrain_for_coloc(
     retained_chunks: list[pd.DataFrame] = []
     t0 = time.time()
 
-    reader = pd.read_csv(
-        normalized, sep="\t", dtype=dtypes, chunksize=chunksize,
-        usecols=lambda c: c in usecols,
+    reader = _eqtl_chunks(
+        normalized, chunksize, genes=("gene", gene_set),
+        dtype=dtypes, usecols=lambda c: c in usecols,
     )
 
     for chunk in reader:

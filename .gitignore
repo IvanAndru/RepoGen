@@ -33,5 +33,6 @@ Thumbs.db
 # AI tools
 .claude/
 
-# Compiled kernels (python -m repogen.native)
+# Compiled kernels (python -m repogen.native) and Parquet copies of eQTL tables
 repogen/native/*.so
+.repogen_cache/
