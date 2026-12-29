@@ -37,6 +37,22 @@ Note that the pip requirements file deliberately does not pin `repogen`
 itself; the package is always installed from the repository you have checked
 out.
 
+### Compiled kernels (optional, recommended)
+
+Two steps, LD clumping in the Mendelian randomisation branch and the
+drug-tissue correlations, have a C++ version that is many times faster. Build
+it once, on the machine type that will run the pipeline, with `g++` or
+`clang++` on `PATH`:
+
+```bash
+python -m repogen.native
+```
+
+Without it, as in the container image below, RepoGen uses PLINK and Python for
+the same steps. Clumping gives
+the same instruments either way; the correlation statistics agree to about 12
+significant digits. Set `REPOGEN_NATIVE=0` to turn the kernels off and compare.
+
 ### Container
 
 A container image is built and published by CI on tagged releases:

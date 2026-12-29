@@ -293,6 +293,7 @@ Expected format:
 
 Recommended:
 - keep one main cis-eQTL file in this folder to avoid loading the wrong file by accident
+- the first run keeps a Parquet copy of the table in `.repogen_cache/` here, so later reads are faster; allow a few GB for it, and delete it whenever you like (MetaBrain's folder gets one too)
 
 Validation:
 

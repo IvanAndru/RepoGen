@@ -17,6 +17,7 @@ import os
 import platform
 import tempfile
 import time
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -24,9 +25,11 @@ from typing import Any, Optional
 import numpy as np
 import pandas as pd
 import scipy
-from scipy.stats import chi2, spearmanr
+from scipy.stats import chi2, rankdata, spearmanr
+from scipy.stats import t as t_dist
 from statsmodels.stats.multitest import multipletests
 
+from repogen import native
 from repogen.config.schema import PipelineConfig
 from repogen.data.schemas import validate_dataframe
 from repogen.utils.io import ensure_directory
@@ -285,6 +288,15 @@ def compute_xsum(
     return xsum, float(pvalue)
 
 
+def _tissue_gene_symbols(disease_sigs: pd.DataFrame, tissue: str) -> dict[int, str]:
+    """Gene symbol of each Entrez ID in one tissue's disease signature."""
+    tissue_df = disease_sigs[disease_sigs["tissue"] == tissue]
+    return dict(zip(
+        tissue_df["gene_entrez_id"].dropna().astype(int),
+        tissue_df["gene_symbol"],
+    ))
+
+
 def compute_top_contributing_genes(
     disease_zscores: dict[int, float],
     drug_zscores: dict[int, float],
@@ -312,11 +324,7 @@ def compute_top_contributing_genes(
     contributions.sort(key=lambda x: x[1], reverse=True)
     top_gene_ids = [g for g, _ in contributions[:n_top]]
 
-    tissue_df = disease_sigs[disease_sigs["tissue"] == tissue]
-    entrez_to_symbol = dict(zip(
-        tissue_df["gene_entrez_id"].dropna().astype(int),
-        tissue_df["gene_symbol"],
-    ))
+    entrez_to_symbol = _tissue_gene_symbols(disease_sigs, tissue)
 
     return [entrez_to_symbol.get(g, str(g)) for g in top_gene_ids]
 
@@ -493,6 +501,80 @@ def _directional_pvalue(rho: float, two_sided_p: float) -> float:
 # ---------------------------------------------------------------------------
 
 
+@dataclass
+class _DrugMatrix:
+    """Every drug's z-scores as one matrix, for drugs that share one gene set."""
+
+    genes: np.ndarray  # Entrez IDs, ascending: the matrix columns
+    z: np.ndarray      # drugs x genes, in the order of drug_zscore_dicts
+
+
+def _drug_matrix(drug_zscore_dicts: dict[str, dict[int, float]]) -> Optional[_DrugMatrix]:
+    """The drugs as a matrix, or None if their gene sets differ or a value is not finite."""
+    drugs = list(drug_zscore_dicts.values())
+    if not drugs:
+        return None
+    listed = list(drugs[0])
+    if any(list(d) != listed for d in drugs):
+        return None
+    genes = np.array(listed, dtype=np.int64)
+    order = np.argsort(genes)
+    z = np.array([np.fromiter(d.values(), dtype=float, count=len(genes)) for d in drugs])[:, order]
+    return _DrugMatrix(genes[order], z) if np.isfinite(z).all() else None
+
+
+def _spearman_pvalue(rho: np.ndarray, n: np.ndarray) -> np.ndarray:
+    """Two-sided p-value of Spearman correlations, as ``scipy.stats.spearmanr`` computes it."""
+    dof = n - 2
+    with np.errstate(divide="ignore", invalid="ignore"):
+        t = rho * np.sqrt((dof / ((rho + 1.0) * (1.0 - rho))).clip(0))
+    return 2 * t_dist.sf(np.abs(t), dof)
+
+
+@dataclass
+class _PairStats:
+    """Results for every tissue (row) and drug (column)."""
+
+    n_overlap: np.ndarray
+    rho: np.ndarray
+    pvalue: np.ndarray
+    xsum: np.ndarray
+    xsum_tie: np.ndarray
+    top_genes: np.ndarray
+
+
+def _native_pair_stats(
+    tissue_dicts: dict[str, dict[int, float]],
+    drug_zscore_dicts: dict[str, dict[int, float]],
+    min_overlap: int,
+    xsum_top_n: int,
+    threads: int,
+) -> Optional[_PairStats]:
+    """All pairs at once in the native kernel, equal to the per-pair functions up to rounding.
+
+    None when the kernels are not built, or the inputs are ones they do not
+    cover (drugs with different gene sets, missing z-scores, fewer than
+    three shared genes allowed); the caller then goes pair by pair.
+    """
+    if native.load() is None or not tissue_dicts or min_overlap < 3 or xsum_top_n < 1:
+        return None
+    drugs = _drug_matrix(drug_zscore_dicts)
+    if drugs is None:
+        return None
+    disease = np.zeros((len(tissue_dicts), len(drugs.genes)))
+    mask = np.zeros(disease.shape, dtype=np.uint8)
+    for row, disease_z in enumerate(tissue_dicts.values()):
+        values = [disease_z.get(g) for g in drugs.genes.tolist()]
+        mask[row] = [v is not None for v in values]
+        disease[row] = [0.0 if v is None else v for v in values]
+    if not np.isfinite(disease).all():
+        return None
+    rho, xsum, tie, top = native.spearman_many(drugs.z, disease, mask, xsum_top_n, 10, threads)
+    rho = rho.clip(-1.0, 1.0)
+    n_overlap = mask.sum(axis=1, dtype=np.int64)
+    return _PairStats(n_overlap, rho, _spearman_pvalue(rho, n_overlap[:, None]), xsum, tie, drugs.genes[top])
+
+
 def _run_correlation_loop(
     tissue_dicts: dict[str, dict[int, float]],
     drug_zscore_dicts: dict[str, dict[int, float]],
@@ -503,39 +585,63 @@ def _run_correlation_loop(
     xsum_top_n: int,
     xsum_permutations: int,
     xsum_seed: int = 42,
+    threads: int = 1,
 ) -> tuple[list[dict], dict]:
     """Run the Spearman correlation loop over all tissue × drug pairs.
+
+    The statistics come from the native kernel when it is available
+    (``_native_pair_stats``), otherwise pair by pair. XSum permutations are
+    always done pair by pair.
 
     Returns:
         Tuple of (results_rows, skip_counts)
     """
     results: list[dict] = []
     n_skipped_overlap = 0
+    pairs = None
+    if xsum_permutations <= 0:
+        pairs = _native_pair_stats(tissue_dicts, drug_zscore_dicts, min_overlap, xsum_top_n, threads)
+        logger.info("Correlation statistics: %s", "native kernel" if pairs is not None else "pair by pair")
 
-    for tissue, disease_z in tissue_dicts.items():
+    for t, (tissue, disease_z) in enumerate(tissue_dicts.items()):
         n_disease_genes = len(disease_z)
-        for pert_id, drug_z in drug_zscore_dicts.items():
-            result = compute_spearman(disease_z, drug_z, min_overlap)
+        symbols = _tissue_gene_symbols(disease_sigs, tissue) if pairs is not None else {}
+        for d, (pert_id, drug_z) in enumerate(drug_zscore_dicts.items()):
+            if pairs is not None:
+                n_overlap = int(pairs.n_overlap[t])
+                result = None if n_overlap < min_overlap else (float(pairs.rho[t, d]), float(pairs.pvalue[t, d]))
+            else:
+                result = compute_spearman(disease_z, drug_z, min_overlap)
             if result is None:
                 n_skipped_overlap += 1
                 logger.debug("Insufficient overlap for %s in %s", pert_id, tissue)
                 continue
-
-            rho, pvalue, n_overlap, overlapping_genes = result
             n_drug_genes = len(drug_z)
 
-            xsum_score, xsum_pvalue = compute_xsum(
-                disease_z, drug_z, overlapping_genes,
-                xsum_top_n, xsum_permutations,
-                xsum_seed=xsum_seed,
-            )
+            if pairs is not None:
+                rho, pvalue = result
+                xsum_score, xsum_pvalue = None, None
+                if n_overlap >= xsum_top_n:
+                    xsum_score = float(pairs.xsum[t, d])
+                    if pairs.xsum_tie[t, d]:
+                        # The score depends on which tied gene is taken; take
+                        # the one the pair-by-pair code takes.
+                        shared = sorted(disease_z.keys() & drug_z.keys())
+                        xsum_score, _ = compute_xsum(disease_z, drug_z, shared, xsum_top_n)
+                top_genes = [symbols.get(g, str(g)) for g in pairs.top_genes[t, d, :n_overlap].tolist()]
+            else:
+                rho, pvalue, n_overlap, overlapping_genes = result
+                xsum_score, xsum_pvalue = compute_xsum(
+                    disease_z, drug_z, overlapping_genes,
+                    xsum_top_n, xsum_permutations,
+                    xsum_seed=xsum_seed,
+                )
+                top_genes = compute_top_contributing_genes(
+                    disease_z, drug_z, overlapping_genes,
+                    disease_sigs, tissue,
+                )
 
             directional_p = _directional_pvalue(rho, pvalue)
-
-            top_genes = compute_top_contributing_genes(
-                disease_z, drug_z, overlapping_genes,
-                disease_sigs, tissue,
-            )
 
             drug_row = drug_meta_df.loc[pert_id] if pert_id in drug_meta_df.index else None
             drug_name = str(getattr(drug_row, "drug_name", pert_id)) if drug_row is not None else pert_id
@@ -906,6 +1012,14 @@ def _lambda_gc(
     }
 
 
+def _unit_ranks(values: np.ndarray) -> np.ndarray:
+    """Each row's average ranks, centred and scaled to length one (NaN for a constant row)."""
+    ranks = rankdata(values, axis=1)
+    ranks -= ranks.mean(axis=1, keepdims=True)
+    with np.errstate(invalid="ignore"):
+        return ranks / np.linalg.norm(ranks, axis=1, keepdims=True)
+
+
 def _run_calibration(
     tissue_dicts: dict[str, dict[int, float]],
     drug_zscore_dicts: dict[str, dict[int, float]],
@@ -955,12 +1069,24 @@ def _run_calibration(
     t0 = time.monotonic()
     rng = np.random.default_rng(seed)
 
+    drugs = _drug_matrix(drug_zscore_dicts) if min_overlap >= 3 else None
     per_tissue_null: dict[str, list[float]] = {t: [] for t in tissue_dicts}
     for tissue, disease_z in tissue_dicts.items():
         genes = sorted(disease_z.keys())
         if not genes:
             continue
         base_vals = np.array([disease_z[g] for g in genes], dtype=float)
+        if drugs is not None and np.isfinite(base_vals).all():
+            # The same shuffles in the same order, with every drug's ranks
+            # correlated in one matrix product.
+            shuffled = np.stack([rng.permutation(base_vals) for _ in range(n_permutations)])
+            _, in_tissue, in_drugs = np.intersect1d(genes, drugs.genes, return_indices=True)
+            if len(in_tissue) < min_overlap:
+                continue
+            rho = _unit_ranks(shuffled[:, in_tissue]) @ _unit_ranks(drugs.z[:, in_drugs]).T
+            pvals = _spearman_pvalue(rho.clip(-1.0, 1.0), np.array(len(in_tissue))).ravel()
+            per_tissue_null[tissue] = pvals[~np.isnan(pvals)].tolist()
+            continue
         for _ in range(n_permutations):
             perm_vals = rng.permutation(base_vals)
             perm_disease = dict(zip(genes, perm_vals.tolist()))
@@ -1076,6 +1202,7 @@ def run_negative_correlation(
     drug_signatures_path: Path,
     drug_targets_path: Path,
     output_dir: Path,
+    threads: int = 1,
 ) -> pd.DataFrame:
     """Orchestrator: run full negative correlation analysis.
 
@@ -1085,6 +1212,7 @@ def run_negative_correlation(
         drug_signatures_path: Path to DrugSignatureRecord Parquet
         drug_targets_path: Path to DrugTargetRecord Parquet
         output_dir: Directory for output files
+        threads: Threads for the native correlation kernel, when it is built
 
     Returns:
         NegativeCorrelationResult DataFrame (per tissue-drug pair)
@@ -1168,6 +1296,7 @@ def run_negative_correlation(
         nc_config.min_overlapping_genes,
         nc_config.xsum_top_n, nc_config.xsum_permutations,
         xsum_seed=nc_config.xsum_seed,
+        threads=threads,
     )
 
     if len(results_rows) == 0:
@@ -1221,6 +1350,7 @@ def run_negative_correlation(
             nc_config.min_overlapping_genes,
             nc_config.xsum_top_n, nc_config.xsum_permutations,
             xsum_seed=nc_config.xsum_seed,
+            threads=threads,
         )
         if len(sens_rows) > 0:
             sensitivity_results = pd.DataFrame(sens_rows)
@@ -1396,6 +1526,8 @@ if __name__ == "__main__":
     parser.add_argument("--config", type=Path, required=True,
                         help="Path to pipeline config YAML")
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--threads", type=int, default=1,
+                        help="Threads for the native correlation kernel, when it is built")
     parser.add_argument("--log-level", type=str, default="INFO")
     args = parser.parse_args()
 
@@ -1411,4 +1543,5 @@ if __name__ == "__main__":
         drug_signatures_path=args.drug_signatures,
         drug_targets_path=args.drug_targets,
         output_dir=args.output_dir,
+        threads=args.threads,
     )

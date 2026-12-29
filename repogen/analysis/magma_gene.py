@@ -13,6 +13,8 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -369,6 +371,100 @@ def prepare_magma_input(
 # ---------------------------------------------------------------------------
 
 
+# PLINK's numbers for the chromosomes MAGMA names by letter.
+_CHROMOSOME_NUMBERS = {**{str(c): c for c in range(1, 24)}, "X": 23}
+
+# What MAGMA says when a chromosome has genes but the GWAS has no SNP on it,
+# typically X. A whole-genome run leaves those genes out without comment.
+_MAGMA_NO_SNPS = "no valid p-values found for any SNPs in the data"
+
+
+def _annotated_chromosomes(gene_annot_file: Path) -> list[int] | None:
+    """Chromosomes with genes in a ``.genes.annot`` file, None if one is not 1-22 or X."""
+    chroms: set[int | None] = set()
+    with open(gene_annot_file, encoding="utf-8") as fh:
+        for line in fh:
+            fields = line.split(None, 2)
+            if len(fields) >= 2 and not line.startswith("#"):
+                chroms.add(_CHROMOSOME_NUMBERS.get(fields[1].split(":", 1)[0].upper()))
+    return None if None in chroms or not chroms else sorted(chroms)
+
+
+def _run_gene_analysis_by_chromosome(
+    magma_binary: Path,
+    reference_bfile: Path,
+    args: list[str],
+    gene_annot_file: Path,
+    output_prefix: Path,
+    n_workers: int,
+) -> bool:
+    """Run MAGMA's gene analysis one chromosome per process, then merge.
+
+    MAGMA uses one core, and supports this split itself (``--batch N chr``
+    and ``--merge``); genes on different chromosomes share no LD, so the
+    merged files are the ones a single run writes. Each process reads the
+    per-chromosome copy of the reference panel that Branch C also uses.
+
+    Returns False, leaving the single run to the caller, when the split
+    cannot be made: no PLINK, an unwritable panel directory, a chromosome
+    other than 1-22 and X, or a MAGMA failure in any part or in the merge.
+    """
+    from repogen.analysis.mendelian_randomisation import (
+        _chromosome_bfile, _detect_plink_binary, ensure_ref_split,
+    )
+
+    chroms = _annotated_chromosomes(gene_annot_file)
+    if chroms is None or len(chroms) < 2:
+        return False
+    try:
+        ensure_ref_split(reference_bfile, _detect_plink_binary(), tuple(chroms))
+    except (OSError, subprocess.CalledProcessError) as e:
+        logger.warning("Cannot split the reference panel by chromosome (%s); running MAGMA in one process", e)
+        return False
+
+    synonyms = Path(f"{reference_bfile}.synonyms")
+    with tempfile.TemporaryDirectory(prefix="magma_batches_", dir=output_prefix.parent) as tmp:
+        parts = Path(tmp) / "genes"
+
+        def run_one(chrom: int) -> subprocess.CompletedProcess:
+            bfile = [str(_chromosome_bfile(reference_bfile, chrom, tuple(chroms)))]
+            if synonyms.is_file():
+                bfile.append(f"synonyms={synonyms}")
+            return subprocess.run(
+                [str(magma_binary), "--bfile", *bfile, *args, "--batch", str(chrom), "chr", "--out", str(parts)],
+                capture_output=True, text=True, check=False,
+            )
+
+        logger.info("Running MAGMA gene analysis on %d chromosomes, %d at a time", len(chroms), n_workers)
+        with ThreadPoolExecutor(n_workers) as pool:
+            results = list(pool.map(run_one, chroms))
+        for chrom, result in zip(chroms, results):
+            if result.returncode == 0:
+                continue
+            if _MAGMA_NO_SNPS in result.stdout + result.stderr:
+                logger.info("Chromosome %d: no GWAS SNPs, so no genes to test", chrom)
+                continue
+            logger.warning(
+                "MAGMA failed on chromosome %d (exit code %d); running it in one process instead\n%s",
+                chrom, result.returncode, (result.stdout + result.stderr)[-1000:],
+            )
+            return False
+
+        done = sorted(Path(tmp).glob("genes.batch*_chr.genes.out"))
+        if not done:
+            return False
+        if len(done) == 1:
+            for ext in ("out", "raw"):
+                shutil.move(str(done[0])[: -len("out")] + ext, f"{output_prefix}.genes.{ext}")
+        else:
+            try:
+                _run_magma_command(magma_binary, ["--merge", str(parts), "--out", str(output_prefix)], "merge step")
+            except subprocess.CalledProcessError as e:
+                logger.warning("MAGMA could not merge the chromosomes (%s); running it in one process instead", e)
+                return False
+    return True
+
+
 def run_magma_gene_analysis(
     magma_binary: Path,
     reference_bfile: Path,
@@ -378,6 +474,7 @@ def run_magma_gene_analysis(
     sample_size: Optional[int] = None,
     gene_model: str = "mean",
     memory_efficient: bool = False,
+    n_workers: int = 1,
 ) -> tuple[Path, Path]:
     """Run MAGMA gene-level analysis.
 
@@ -399,6 +496,9 @@ def run_magma_gene_analysis(
         sample_size: Constant sample size (if None, per-SNP N from file).
         gene_model: ``"mean"`` or ``"multi"``.
         memory_efficient: If True, use ``--batch-size 50``.
+        n_workers: MAGMA processes to run at once, one chromosome each (about
+            0.8 GB of memory per process). 1, or *memory_efficient*, keeps
+            the single whole-genome run. The results are the same.
 
     Returns:
         Tuple of (path_to_genes_out, path_to_genes_raw).
@@ -408,8 +508,6 @@ def run_magma_gene_analysis(
         FileNotFoundError: If expected output files were not created.
     """
     args = [
-        "--bfile",
-        str(reference_bfile),
         "--pval",
         str(pval_file),
     ]
@@ -428,9 +526,15 @@ def run_magma_gene_analysis(
     if memory_efficient:
         args.extend(["--batch-size", "50"])
 
-    args.extend(["--out", str(output_prefix)])
-
-    _run_magma_command(magma_binary, args, "gene analysis")
+    by_chromosome = n_workers > 1 and not memory_efficient and _run_gene_analysis_by_chromosome(
+        magma_binary, reference_bfile, args, gene_annot_file, output_prefix, n_workers,
+    )
+    if not by_chromosome:
+        _run_magma_command(
+            magma_binary,
+            ["--bfile", str(reference_bfile), *args, "--out", str(output_prefix)],
+            "gene analysis",
+        )
 
     genes_out = Path(f"{output_prefix}.genes.out")
     genes_raw = Path(f"{output_prefix}.genes.raw")
@@ -597,6 +701,7 @@ def run_gene_analysis(
     gene_loc_file: Path,
     resources_dir: Path,
     output_dir: Path,
+    n_workers: int = 1,
 ) -> pd.DataFrame:
     """Main entry point.  Orchestrates the full MAGMA gene analysis pipeline.
 
@@ -625,6 +730,7 @@ def run_gene_analysis(
             files).
         output_dir: Output directory.  Results saved under
             ``{output_dir}/{study_name}/magma/``.
+        n_workers: MAGMA processes to run at once.
 
     Returns:
         Gene-level results DataFrame.
@@ -681,6 +787,7 @@ def run_gene_analysis(
         sample_size=constant_n,
         gene_model=magma_cfg.gene_model,
         memory_efficient=magma_cfg.memory_efficient,
+        n_workers=n_workers,
     )
 
     # 5. Parse results
@@ -795,6 +902,10 @@ if __name__ == "__main__":
         "--study-name", type=str, default="study",
         help="Study name for output file naming",
     )
+    parser.add_argument(
+        "--threads", type=int, default=1,
+        help="MAGMA processes to run at once, one chromosome each",
+    )
 
     args = parser.parse_args()
 
@@ -820,6 +931,7 @@ if __name__ == "__main__":
         gene_loc_file=args.gene_loc,
         resources_dir=args.resources_dir,
         output_dir=args.output_dir,
+        n_workers=args.threads,
     )
 
     logger.info(

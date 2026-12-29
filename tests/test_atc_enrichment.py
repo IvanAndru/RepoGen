@@ -12,6 +12,7 @@ from pydantic import ValidationError
 from scipy import stats
 
 from repogen.analysis.atc_enrichment import (
+    _ClassTStats,
     ATC_LEVEL_PREFIX,
     _deserialize_atc_codes,
     _has_atc_codes,
@@ -545,34 +546,38 @@ class TestPermutation:
         n_genes = np.arange(1.0, N + 1.0)
         sigma_inv = np.eye(N)
 
-        captured_calls: list[dict] = []
-        original_gls = run_gls_regression
+        captured: list[np.ndarray] = []
+        original = _ClassTStats.__call__
 
-        def spy_gls(y_, indicator_, n_genes_, inv_, two_sided_=False):
-            captured_calls.append({
-                "indicator": indicator_.copy(),
-                "n_genes": n_genes_.copy(),
-            })
-            return original_gls(y_, indicator_, n_genes_, inv_, two_sided_)
+        def spy(self, members):
+            captured.append(members.copy())
+            return original(self, members)
 
-        with patch("repogen.analysis.atc_enrichment.run_gls_regression", side_effect=spy_gls):
-            run_permutation_test(
+        n_genes_before = n_genes.copy()
+        with patch.object(_ClassTStats, "__call__", spy):
+            result = run_permutation_test(
                 y, classes, drug_id_to_idx, n_genes, sigma_inv,
                 n_permutations=20, seed=42, two_sided=False,
             )
 
-        # First call is the observed (real indicator); rest are permutations
-        assert len(captured_calls) == 21
-        obs_indicator = captured_calls[0]["indicator"]
-        perm_indicators = [c["indicator"] for c in captured_calls[1:]]
-
-        # At least some permuted indicators differ from the observed
-        n_different = sum(not np.array_equal(pi, obs_indicator) for pi in perm_indicators)
+        # First call is the observed class; the rest are permutations
+        assert captured[0].tolist() == [[0, 1, 2, 3, 4]]
+        permuted = np.concatenate(captured[1:])
+        assert permuted.shape == (20, 5)
+        assert all(len(set(row)) == 5 for row in permuted.tolist())
+        n_different = sum(set(row) != set(range(5)) for row in permuted.tolist())
         assert n_different > 0, "Permuted indicators should differ from observed"
 
-        # n_genes must be identical (same object values) in every call
-        for call in captured_calls:
-            np.testing.assert_array_equal(call["n_genes"], n_genes)
+        # The p-value is the one the regression gives class by class when only
+        # the indicator changes and every drug keeps its own n_genes.
+        def t_stat(members):
+            indicator = np.zeros(N)
+            indicator[members] = 1.0
+            return run_gls_regression(y, indicator, n_genes_before, sigma_inv)["t_stat"]
+
+        n_extreme = sum(t_stat(row) >= t_stat(list(range(5))) for row in permuted.tolist())
+        assert result["CLS1"] == (n_extreme + 1) / 21
+        np.testing.assert_array_equal(n_genes, n_genes_before)
 
     def test_reproducible_with_seed(self):
         rng = np.random.default_rng(42)

@@ -8,6 +8,7 @@ Optional: Permutation-based enrichment test.
 from __future__ import annotations
 
 import json
+import math
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -577,6 +578,25 @@ def parse_magma_drug_results(
 # ---------------------------------------------------------------------------
 
 
+def _exact_mwu_sf(m: int, n: int) -> np.ndarray:
+    """P(U >= u) for u = 0..m*n under the exact null, for samples of m and n without ties.
+
+    The number of ways to reach each U is a coefficient of the Gaussian
+    binomial prod_{i=1..m} (1 - q^(n+i)) / (1 - q^i), built up one factor at
+    a time. Rounding gathers at the high end of the array, so the upper tail
+    is read from the low end, which mirrors it.
+    """
+    counts = np.zeros(m * n + 1)
+    counts[0] = 1.0
+    for i in range(1, m + 1):
+        shift = n + i
+        if shift < len(counts):
+            counts[shift:] -= counts[:-shift].copy()
+        for start in range(i):
+            counts[start::i] = np.cumsum(counts[start::i])
+    return (np.cumsum(counts) / math.comb(m + n, m))[::-1]
+
+
 def compute_wilcoxon_auc(
     gene_z_scores: pd.Series,
     drug_gene_sets: dict[str, list[int]],
@@ -599,6 +619,19 @@ def compute_wilcoxon_auc(
     """
     z_arr = gene_z_scores.values
     entrez_arr = gene_entrez_ids.astype(int).values
+
+    # Every drug splits the same genes in two, so they are ranked once. The
+    # p-value follows scipy's mannwhitneyu(method="auto"): exact when a group
+    # has at most 8 genes and no z-scores tie, otherwise the normal
+    # approximation with tie and continuity corrections. scipy rebuilds the
+    # exact distribution whenever the group size changes, which took nearly
+    # all of this step; here it is kept per size.
+    rankable = bool(np.isfinite(z_arr.astype(float)).all())
+    if rankable:
+        ranks = stats.rankdata(z_arr)
+        _, tie_sizes = np.unique(z_arr, return_counts=True)
+        tie_term = float((tie_sizes.astype(float) ** 3 - tie_sizes).sum())
+    exact_sf: dict[tuple[int, int], np.ndarray] = {}
 
     results = []
     for drug_id, target_entrez in drug_gene_sets.items():
@@ -626,9 +659,21 @@ def compute_wilcoxon_auc(
             continue
 
         try:
-            u_stat, p_val = stats.mannwhitneyu(
-                target_z, non_target_z, alternative="greater"
-            )
+            if rankable:
+                u_stat = ranks[target_mask].sum() - n_target * (n_target + 1) / 2
+                if tie_term == 0 and min(n_target, n_non_target) <= 8:
+                    sizes = (min(n_target, n_non_target), max(n_target, n_non_target))
+                    if sizes not in exact_sf:
+                        exact_sf[sizes] = _exact_mwu_sf(*sizes)
+                    p_val = min(exact_sf[sizes][int(u_stat)], 1.0)
+                else:
+                    n = n_target + n_non_target
+                    sd = np.sqrt(n_target * n_non_target / 12 * ((n + 1) - tie_term / (n * (n - 1))))
+                    p_val = stats.norm.sf((u_stat - n_target * n_non_target / 2 - 0.5) / sd)
+            else:
+                u_stat, p_val = stats.mannwhitneyu(
+                    target_z, non_target_z, alternative="greater"
+                )
             auc = u_stat / (n_target * n_non_target)
         except ValueError:
             auc = 0.5

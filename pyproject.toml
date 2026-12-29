@@ -69,6 +69,9 @@ repogen = "repogen.cli:main"
 [tool.setuptools.packages.find]
 include = ["repogen*"]
 
+[tool.setuptools.package-data]
+"repogen.native" = ["*.cpp"]
+
 [tool.pytest.ini_options]
 markers = [
     "golden: Golden fixture numerical parity tests (require pre-generated reference outputs)",

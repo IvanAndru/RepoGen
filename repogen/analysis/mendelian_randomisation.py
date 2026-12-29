@@ -18,15 +18,20 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+import pyarrow.parquet as pq
 import scipy.special
 import scipy.stats
 from statsmodels.stats.multitest import multipletests
 
+from repogen import native
 from repogen.config.schema import (
     EQTLSourceConfig,
     MRConfig,
@@ -205,9 +210,11 @@ def ensure_ref_freq(bfile_full_path: Path, plink_binary: Path) -> Path:
 _SPLIT_CHROMOSOMES = tuple(range(1, 23))
 
 
-def _chromosome_bfile(bfile_full_path: Path, chrom: object) -> Path | None:
+def _chromosome_bfile(
+    bfile_full_path: Path, chrom: object, chromosomes: tuple[int, ...] = _SPLIT_CHROMOSOMES,
+) -> Path | None:
     """Per-chromosome copy of the reference panel, if ``ensure_ref_split`` made one."""
-    if not isinstance(chrom, (int, np.integer)) or int(chrom) not in _SPLIT_CHROMOSOMES:
+    if not isinstance(chrom, (int, np.integer)) or int(chrom) not in chromosomes:
         return None
     prefix = Path(f"{bfile_full_path}.chr{int(chrom)}")
     if all(Path(f"{prefix}{ext}").exists() for ext in (".bed", ".bim", ".fam")):
@@ -215,7 +222,9 @@ def _chromosome_bfile(bfile_full_path: Path, chrom: object) -> Path | None:
     return None
 
 
-def ensure_ref_split(bfile_full_path: Path, plink_binary: Path) -> None:
+def ensure_ref_split(
+    bfile_full_path: Path, plink_binary: Path, chromosomes: tuple[int, ...] = _SPLIT_CHROMOSOMES,
+) -> None:
     """Write one PLINK fileset per autosome beside the reference panel, once.
 
     PLINK parses the whole ``.bim`` on every call, and clumping calls it once
@@ -224,8 +233,8 @@ def ensure_ref_split(bfile_full_path: Path, plink_binary: Path) -> None:
     clumping results are unchanged. Each fileset is written under a
     temporary name and renamed into place, so a partial write is never used.
     """
-    for chrom in _SPLIT_CHROMOSOMES:
-        if _chromosome_bfile(bfile_full_path, chrom) is not None:
+    for chrom in chromosomes:
+        if _chromosome_bfile(bfile_full_path, chrom, chromosomes) is not None:
             continue
         final = Path(f"{bfile_full_path}.chr{chrom}")
         tmp = Path(f"{final}.tmp{os.getpid()}")
@@ -474,6 +483,78 @@ _METABRAIN_USECOLS = [
 ]
 
 
+def _eqtl_chunks(
+    path: Path, chunksize: int, genes: tuple[str, set[str]] | None = None, **read_csv_options,
+) -> Iterator[pd.DataFrame]:
+    """``pd.read_csv(path, sep="\\t", chunksize=...)``, keeping a Parquet copy.
+
+    The eQTL tables are large gzip files that every run reads twice, and
+    decompressing and parsing them is most of that time. The first full read
+    writes the parsed chunks to ``.repogen_cache/`` beside the file; later
+    reads take the same chunks, with the same values and dtypes, from there.
+    A copy made from a file of another size or date, or read with other
+    columns, dtypes or chunk size, is ignored and replaced. If it cannot be
+    written (a read-only directory, a full disk) the table is simply read as
+    before.
+
+    ``genes`` (column, values) says the caller needs only those genes: rows
+    of other genes may be left out.
+    """
+    cache = path.parent / ".repogen_cache" / f"{path.name}.parquet"
+    stat = path.stat()
+    header = pd.read_csv(path, sep="\t", nrows=0, **read_csv_options)
+    columns = ",".join(f"{name}={dtype}" for name, dtype in header.dtypes.items())
+    made_from = f"{stat.st_size}:{stat.st_mtime_ns}:{chunksize}:{columns}".encode()
+    try:
+        source = pq.ParquetFile(cache)
+        usable = (source.schema_arrow.metadata or {}).get(b"repogen_source") == made_from
+    except (OSError, pa.ArrowInvalid):
+        usable = False
+    if usable:
+        logger.info("Reading the Parquet copy of %s", path.name)
+        for group in range(source.num_row_groups):
+            table = source.read_row_group(group)
+            if genes is not None:
+                column, wanted = genes
+                table = table.filter(pc.is_in(table[column], pa.array(sorted(wanted), table.schema.field(column).type)))
+            yield table.to_pandas()
+        return
+
+    tmp = cache.with_suffix(f".tmp{os.getpid()}")
+    writer = None
+    keep = True
+    try:
+        for chunk in pd.read_csv(path, sep="\t", chunksize=chunksize, **read_csv_options):
+            if keep:
+                try:
+                    table = pa.Table.from_pandas(chunk, preserve_index=False)
+                    if writer is None:
+                        cache.parent.mkdir(exist_ok=True)
+                        schema = table.schema.with_metadata(
+                            {**(table.schema.metadata or {}), b"repogen_source": made_from}
+                        )
+                        writer = pq.ParquetWriter(tmp, schema, compression="zstd")
+                    writer.write_table(table.replace_schema_metadata(schema.metadata), row_group_size=chunksize)
+                except (OSError, pa.ArrowException, ValueError) as e:
+                    logger.warning("No Parquet copy of %s kept: %s", path.name, e)
+                    keep = False
+            yield chunk
+        if keep and writer is not None:
+            try:
+                writer.close()
+                os.replace(tmp, cache)
+                logger.info("Parquet copy of %s written to %s", path.name, cache)
+            except (OSError, pa.ArrowException) as e:
+                logger.warning("No Parquet copy of %s kept: %s", path.name, e)
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except (OSError, pa.ArrowException):
+                pass
+        tmp.unlink(missing_ok=True)
+
+
 def _get_peak_rss_mb() -> float:
     """Return peak RSS in MB (Linux only; returns 0.0 on other platforms)."""
     try:
@@ -595,9 +676,8 @@ def _load_eqtlgen_chunked(
         "Gene": "gene", "NrSamples": "n", "GeneChr": "gene_chr", "GenePos": "gene_pos",
     }
 
-    reader = pd.read_csv(
-        eqtl_path, sep="\t", usecols=_EQTLGEN_USECOLS,
-        dtype=_EQTLGEN_DTYPES, chunksize=chunksize,
+    reader = _eqtl_chunks(
+        eqtl_path, chunksize, usecols=_EQTLGEN_USECOLS, dtype=_EQTLGEN_DTYPES,
     )
 
     t0 = time.time()
@@ -931,9 +1011,8 @@ def _load_metabrain_chunked(
     total_rows_read = 0
     total_rows_retained = 0
 
-    reader = pd.read_csv(
-        normalized, sep="\t", dtype=dtypes, chunksize=chunksize,
-        usecols=lambda c: c in usecols,
+    reader = _eqtl_chunks(
+        normalized, chunksize, dtype=dtypes, usecols=lambda c: c in usecols,
     )
 
     t0 = time.time()
@@ -1116,9 +1195,9 @@ def _reload_eqtlgen_for_coloc(
     retained_chunks: list[pd.DataFrame] = []
     t0 = time.time()
 
-    reader = pd.read_csv(
-        eqtl_path, sep="\t", usecols=_EQTLGEN_USECOLS,
-        dtype=_EQTLGEN_DTYPES, chunksize=chunksize,
+    reader = _eqtl_chunks(
+        eqtl_path, chunksize, genes=("Gene", gene_set),
+        usecols=_EQTLGEN_USECOLS, dtype=_EQTLGEN_DTYPES,
     )
 
     for chunk in reader:
@@ -1191,9 +1270,9 @@ def _reload_metabrain_for_coloc(
     retained_chunks: list[pd.DataFrame] = []
     t0 = time.time()
 
-    reader = pd.read_csv(
-        normalized, sep="\t", dtype=dtypes, chunksize=chunksize,
-        usecols=lambda c: c in usecols,
+    reader = _eqtl_chunks(
+        normalized, chunksize, genes=("gene", gene_set),
+        dtype=dtypes, usecols=lambda c: c in usecols,
     )
 
     for chunk in reader:
@@ -1621,6 +1700,135 @@ def _build_instrument_set(
     return instruments, info
 
 
+def _panel_variants(prefix: Path, snps: pd.Series) -> tuple[pd.DataFrame, np.ndarray, int] | None:
+    """The panel's rows for ``snps``, its genotype bytes and its sample count.
+
+    None when the fileset is one PLINK would treat differently from
+    ``native.clump_many``: a ``.bed`` that is not variant-major, or samples
+    with parents in the panel, whom PLINK leaves out of LD.
+    """
+    fam = pd.read_csv(f"{prefix}.fam", sep=r"\s+", header=None, dtype=str)
+    bed = np.memmap(f"{prefix}.bed", dtype=np.uint8, mode="r")
+    if bytes(bed[:3]) != b"\x6c\x1b\x01" or not (fam[[2, 3]] == "0").all(axis=None):
+        return None
+    bim = pd.read_csv(f"{prefix}.bim", sep="\t", header=None, usecols=[1, 3], dtype={1: str, 3: np.int64})
+    bim.columns = ["SNP", "panel_bp"]
+    bim["panel_row"] = np.arange(len(bim))
+    if len(bed) - 3 != len(bim) * ((len(fam) + 3) // 4):
+        return None
+    wanted = snps.drop_duplicates().to_frame("SNP")
+    return bim.merge(wanted, on="SNP", how="inner"), bed[3:], len(fam)
+
+
+def _build_instrument_sets(
+    instruments_df: pd.DataFrame,
+    gene_info_map: dict[str, dict],
+    gwas_df: pd.DataFrame,
+    config: MRConfig,
+    bfile_full_path: Path,
+    lookup: _GwasJoinIndex,
+    allow_positional: bool,
+    threads: int,
+) -> dict[str, tuple[pd.DataFrame, dict]]:
+    """``select_instruments`` and ``_build_instrument_set`` for many genes at once.
+
+    One join and one native clumping call per chromosome replace a join and a
+    PLINK process per gene; the instruments, their order and the counts are
+    the same. Genes missing from the returned dict are left to the per-gene
+    code: those off the autosomes, or with a SNP that has no ID or appears
+    twice in the panel, and every gene when the native kernels are not built.
+    """
+    sets: dict[str, tuple[pd.DataFrame, dict]] = {}
+    if native.load() is None:
+        return sets
+
+    known = {
+        g: i for g, i in gene_info_map.items()
+        if _chromosome_bfile(bfile_full_path, i.get("chr")) is not None and i.get("start") is not None
+    }
+    rows = instruments_df.loc[instruments_df["gene"].isin(set(known))]
+    rows = rows.loc[~rows["gene"].isin(set(rows.loc[rows["SNP"].isna(), "gene"]))]
+    window = config.cis_window_kb * 1000
+
+    for chrom, on_chrom in rows.groupby(rows["gene"].map({g: int(i["chr"]) for g, i in known.items()})):
+        genes = on_chrom["gene"].unique()
+        start = on_chrom["gene"].map({g: known[g]["start"] for g in genes})
+        selected = (
+            (on_chrom["chr"] == chrom)
+            & (on_chrom["pos"] >= start - window) & (on_chrom["pos"] <= start + window)
+            & (on_chrom["pval"] < config.instrument_pval)
+        )
+        candidates = on_chrom.loc[selected.fillna(False).astype(bool)]
+        strong = f_statistic(candidates["beta"].values, candidates["se"].values) >= config.f_stat_threshold
+        candidates = candidates.loc[strong]
+        nothing = {g: (pd.DataFrame(), {}) for g in genes}
+        harmonised = harmonise_gwas_eqtl(
+            gwas_df, candidates, lookup=lookup, allow_positional=allow_positional, by_gene=True,
+        )
+        if harmonised.empty:
+            sets.update(nothing)
+            continue
+        palindromic = harmonised.attrs.pop("palindromic")
+
+        # Rank as _build_instrument_set does, within each gene.
+        abs_z = (harmonised["beta_exposure"] / harmonised["se_exposure"]).abs()
+        usable = (
+            harmonised.assign(abs_z=abs_z)
+            .sort_values(["gene", "abs_z", "SNP"], ascending=[True, False, True], kind="mergesort")
+            .drop_duplicates(subset=["gene", "SNP"], keep="first")
+            .drop(columns="abs_z")
+            .reset_index(drop=True)
+        )
+        panel = _panel_variants(_chromosome_bfile(bfile_full_path, chrom), usable["SNP"])
+        if panel is None:
+            logger.info("Chromosome %d: reference panel needs PLINK, clumping gene by gene", chrom)
+            continue
+        variants, bed, n_samples = panel
+        repeated = set(variants.loc[variants["SNP"].duplicated(), "SNP"])
+        variants = variants.drop_duplicates(subset="SNP")
+        located = usable[["SNP"]].merge(variants, on="SNP", how="left")
+
+        gene_of = usable["gene"].to_numpy()
+        first = np.flatnonzero(np.r_[True, gene_of[1:] != gene_of[:-1]])
+        offsets = np.r_[first, len(usable)]
+        n_usable = np.diff(offsets)
+        keep = native.clump_many(
+            bed, n_samples, offsets,
+            located["panel_row"].fillna(-1).to_numpy(np.int64), located["panel_bp"].fillna(0).to_numpy(np.int32),
+            r2=config.clump_r2, kb=config.cis_window_kb, threads=threads,
+        )
+        # A single usable SNP is kept whether or not the panel has it.
+        keep |= np.repeat(n_usable == 1, n_usable)
+        instruments = usable.loc[keep].drop(columns="gene")
+        last = np.cumsum(np.add.reduceat(keep, first, dtype=np.int64))
+        by_plink = set(usable.loc[usable["SNP"].isin(repeated), "gene"]) if repeated else set()
+
+        n_candidates = candidates.groupby("gene")["SNP"].nunique()
+        for i, gene in enumerate(gene_of[first]):
+            del nothing[gene]
+            if gene in by_plink:
+                continue
+            chosen = instruments.iloc[last[i - 1] if i else 0:last[i]].reset_index(drop=True)
+            info = {
+                "n_candidate_snps": int(n_candidates[gene]),
+                "n_usable_snps": int(n_usable[i]),
+                "lead_instrument_snp": None,
+                "lead_instrument_palindromic": None,
+                "lead_instrument_in_panel": None,
+                **{f"palindromic_{key}": int(n) for key, n in palindromic.loc[gene].items()},
+            }
+            if not chosen.empty:
+                in_panel = chosen.loc[0, "in_panel"]
+                info["lead_instrument_snp"] = chosen.loc[0, "SNP"]
+                info["lead_instrument_palindromic"] = bool(chosen.loc[0, "palindromic"])
+                info["lead_instrument_in_panel"] = (
+                    True if n_usable[i] > 1 else None if pd.isna(in_panel) else bool(in_panel)
+                )
+            sets[gene] = (chosen, info)
+        sets.update(nothing)
+    return sets
+
+
 def _coloc_shared_snps(
     eqtl_gene_df: pd.DataFrame,
     gwas_df: pd.DataFrame,
@@ -1649,7 +1857,16 @@ def _coloc_shared_snps(
 
 
 def _allele_matches(merged: pd.DataFrame) -> dict[str, np.ndarray]:
-    """Compare eQTL alleles (a1, a2) with GWAS alleles (A1, A2) row by row."""
+    """Compare eQTL alleles (a1, a2) with GWAS alleles (A1, A2) row by row.
+
+    A large frame repeats a few distinct allele combinations, so each is
+    compared once and its answer given to every row that has it.
+    """
+    if len(merged) > 10_000:
+        combination = merged.groupby(["a1", "a2", "A1", "A2"], sort=False, dropna=False).ngroup()
+        _, first, row_of = np.unique(combination.to_numpy(), return_index=True, return_inverse=True)
+        if len(first) <= 10_000:
+            return {k: v[row_of] for k, v in _allele_matches(merged.iloc[first]).items()}
     e_a1 = merged["a1"].str.upper().values
     e_a2 = merged["a2"].str.upper().values
     g_a1 = merged["A1"].str.upper().values
@@ -1672,6 +1889,7 @@ def harmonise_gwas_eqtl(
     instruments: pd.DataFrame,
     lookup: _GwasJoinIndex | None = None,
     allow_positional: bool = True,
+    by_gene: bool = False,
 ) -> pd.DataFrame:
     """Align GWAS and eQTL alleles for MR instruments.
 
@@ -1687,7 +1905,10 @@ def harmonise_gwas_eqtl(
     are dropped. The counts are in ``result.attrs["palindromic"]``.
 
     ``lookup`` and ``allow_positional`` are passed to the join (see
-    ``_merge_eqtl_gwas_two_stage``).
+    ``_merge_eqtl_gwas_two_stage``). ``by_gene`` is for instruments of many
+    genes at once: the result gains a ``gene`` column and the counts become a
+    frame with one row per gene. No step looks beyond a row and its GWAS
+    match, so each gene's rows are those it would get on its own.
     """
     if instruments.empty:
         return pd.DataFrame()
@@ -1724,12 +1945,16 @@ def harmonise_gwas_eqtl(
     )
     agree = (eaf_eqtl < 0.5) == (eaf_gwas < 0.5)
     pal_keep = pal & has_freq & ~near_half & agree
-    counts = {
-        "kept": int(pal_keep.sum()),
-        "dropped_no_frequency": int((pal & ~has_freq).sum()),
-        "dropped_near_half": int((pal & near_half).sum()),
-        "dropped_disagree": int((pal & has_freq & ~near_half & ~agree).sum()),
+    outcomes = {
+        "kept": pal_keep,
+        "dropped_no_frequency": pal & ~has_freq,
+        "dropped_near_half": pal & near_half,
+        "dropped_disagree": pal & has_freq & ~near_half & ~agree,
     }
+    if by_gene:
+        counts = pd.DataFrame(outcomes).groupby(merged["gene"].to_numpy()).sum()
+    else:
+        counts = {key: int(rows.sum()) for key, rows in outcomes.items()}
 
     keep = (compatible & ~palindromic) | pal_keep
     flip_sign = np.where(palindromic, flipped, flipped | m["comp_flipped"])
@@ -1764,6 +1989,8 @@ def harmonise_gwas_eqtl(
         "palindromic": palindromic[keep],
         "in_panel": merged["IN_PANEL"].values if "IN_PANEL" in merged.columns else None,
     })
+    if by_gene:
+        result.insert(0, "gene", merged["gene"].values)
     result.attrs["palindromic"] = counts
 
     return result
@@ -3410,6 +3637,7 @@ def _run_mr_for_gene(
     bonf_threshold: float,
     skip_coloc: bool = False,
     gwas_lookup: _GwasJoinIndex | None = None,
+    instrument_set: tuple[pd.DataFrame, dict] | None = None,
 ) -> dict | None:
     """Run MR pipeline for a single gene. Returns result dict or None.
 
@@ -3420,25 +3648,30 @@ def _run_mr_for_gene(
         handles coloc in a separate Phase 3 pass).
     gwas_lookup : _GwasJoinIndex | None
         Join index built once from ``gwas_df``; same result, faster joins.
+    instrument_set : tuple[pd.DataFrame, dict] | None
+        This gene's entry from ``_build_instrument_sets``, if it has one.
     """
-    candidates = select_instruments(
-        eqtl_df, gene,
-        cis_window_kb=config.cis_window_kb,
-        gene_start=gene_info["start"],
-        gene_chr=gene_info["chr"],
-        pval_threshold=config.instrument_pval,
-        f_stat_threshold=config.f_stat_threshold,
-    )
-
-    if candidates.empty:
-        return None
-
     allow_positional = _positional_join_allowed(source_name, gwas_metadata)
-    harmonised, instrument_info = _build_instrument_set(
-        candidates, gwas_df, config, bfile_full_path, plink_binary,
-        gene_chr=gene_info.get("chr"), lookup=gwas_lookup,
-        allow_positional=allow_positional,
-    )
+    if instrument_set is not None:
+        harmonised, instrument_info = instrument_set
+    else:
+        candidates = select_instruments(
+            eqtl_df, gene,
+            cis_window_kb=config.cis_window_kb,
+            gene_start=gene_info["start"],
+            gene_chr=gene_info["chr"],
+            pval_threshold=config.instrument_pval,
+            f_stat_threshold=config.f_stat_threshold,
+        )
+
+        if candidates.empty:
+            return None
+
+        harmonised, instrument_info = _build_instrument_set(
+            candidates, gwas_df, config, bfile_full_path, plink_binary,
+            gene_chr=gene_info.get("chr"), lookup=gwas_lookup,
+            allow_positional=allow_positional,
+        )
     if harmonised.empty:
         return None
     distance_kb = np.abs(harmonised["pos"].to_numpy(dtype=float) - float(gene_info["start"])) / 1000.0
@@ -3944,11 +4177,20 @@ def run_mendelian_randomisation(
                 key=lambda x: (-len(x[1]), x[0]),
             )
             n_gene_tasks = len(gene_tasks)
+            instrument_sets = _build_instrument_sets(
+                instruments_df, gene_info_map, gwas_df, config, bfile_full_path,
+                gwas_lookup, _positional_join_allowed(source_name, gwas_metadata),
+                threads=effective_workers,
+            )
+            if instrument_sets:
+                logger.info(
+                    "Instruments for %d of %d genes built in one batch (%.1fs)",
+                    len(instrument_sets), n_gene_tasks, time.time() - phase2_t0,
+                )
 
             if effective_workers <= 1 or n_gene_tasks <= 1:
                 # Sequential execution - exact baseline parity
-                phase2_t0 = time.time()
-                last_log_time = phase2_t0
+                last_log_time = time.time()
                 for task_idx, (gene, gene_instruments) in enumerate(gene_tasks):
                     gene_info = gene_info_map[gene]
                     result, metrics = _run_mr_for_gene_timed(
@@ -3964,6 +4206,7 @@ def run_mendelian_randomisation(
                         bonf_threshold=bonf_threshold,
                         skip_coloc=True,
                         gwas_lookup=gwas_lookup,
+                        instrument_set=instrument_sets.get(gene),
                     )
                     task_times.append((gene, metrics["task_time_seconds"]))
                     if result is not None:
@@ -3991,8 +4234,7 @@ def run_mendelian_randomisation(
             else:
                 # Parallel execution via ThreadPoolExecutor (manual lifecycle
                 # so fail-fast doesn't block on __exit__ shutdown(wait=True))
-                phase2_t0 = time.time()
-                last_log_time = phase2_t0
+                last_log_time = time.time()
                 results_by_idx: dict[int, dict | None] = {}
                 completed_count = 0
                 parallel_significant = 0
@@ -4018,6 +4260,7 @@ def run_mendelian_randomisation(
                             bonf_threshold=bonf_threshold,
                             skip_coloc=True,
                             gwas_lookup=gwas_lookup,
+                            instrument_set=instrument_sets.get(gene),
                         )
                         future_to_idx[future] = task_idx
 
